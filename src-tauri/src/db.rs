@@ -369,6 +369,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), AppError> {
     crate::catalogue::ids::create_tables(&mut tx).await?;
     crate::release_check::create_tables(&mut tx).await?;
     crate::notices::create_tables(&mut tx).await?;
+    crate::bookmarks::create_tables(&mut tx).await?;
     migrate_watchlist_status(&mut tx).await?;
     migrate_watchlist_episodes(&mut tx).await?;
     migrate_download_languages(&mut tx).await?;
@@ -400,7 +401,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), AppError> {
 /// The user's own data keyed by an anime id, as (table, id column). Links come before files
 /// (files refer to their link). Downloads, playlist items and the tracker queue are left out:
 /// their rows are single things (a file, a playlist entry, a push) that a copy would double.
-const ANIME_KEYED_TABLES: [(&str, &str); 9] = [
+const ANIME_KEYED_TABLES: [(&str, &str); 10] = [
     ("watch_history", "anilist_id"),
     ("watch_events", "anilist_id"),
     ("watchlist", "anilist_id"),
@@ -410,6 +411,7 @@ const ANIME_KEYED_TABLES: [(&str, &str); 9] = [
     ("release_checks", "media_id"),
     ("local_media_links", "anilist_id"),
     ("local_media_files", "anilist_id"),
+    ("episode_bookmarks", "anilist_id"),
 ];
 
 /// Copies what the user did under a stand-in id (an anime first known without its AniList id)
@@ -466,6 +468,7 @@ async fn merge_stand_ins(conn: &mut SqliteConnection) -> Result<(), AppError> {
     .execute(&mut *conn)
     .await?;
 
+    let bookmarks_before = crate::bookmarks::last_id(&mut *conn).await?;
     for (table, key) in ANIME_KEYED_TABLES {
         let columns: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
             .fetch_all(&mut *conn)
@@ -498,6 +501,8 @@ async fn merge_stand_ins(conn: &mut SqliteConnection) -> Result<(), AppError> {
         .execute(&mut *conn)
         .await?;
     }
+    // Copied bookmarks keep the per-episode cap, like those added by hand.
+    crate::bookmarks::drop_over_cap(&mut *conn, bookmarks_before).await?;
     sqlx::query("UPDATE catalogue_merged_ids SET merged_at = ?1 WHERE merged_at = 0")
         .bind(current_unix_millis())
         .execute(&mut *conn)
@@ -773,6 +778,29 @@ pub async fn get_episode_progress(
     .await?;
 
     Ok(row.map(|r| (r.get("position_ms"), r.get("duration_ms"))))
+}
+
+/// `(episode, position_ms, duration_ms)` of every episode of `anilist_id` with saved progress.
+pub async fn get_episode_progress_list(
+    pool: &SqlitePool,
+    anilist_id: i32,
+) -> Result<Vec<(f64, i64, i64)>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT episode_number, position_ms, duration_ms
+        FROM watch_history
+        WHERE anilist_id = ?1
+        ORDER BY episode_number ASC
+        "#,
+    )
+    .bind(anilist_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("episode_number"), r.get("position_ms"), r.get("duration_ms")))
+        .collect())
 }
 
 /// Inserts or updates the row of `(entry.anilist_id, entry.episode_number)`. A finished

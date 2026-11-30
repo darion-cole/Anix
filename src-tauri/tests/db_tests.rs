@@ -351,6 +351,13 @@ async fn progress_is_kept_per_episode() {
     assert_eq!(db::get_episode_progress(&pool, 101, 3.0).await.unwrap(), None);
     assert_eq!(db::get_episode_progress(&pool, 999, 1.0).await.unwrap(), None);
 
+    // The list read for the player's episode drawer: every saved episode of one anime, in order.
+    assert_eq!(
+        db::get_episode_progress_list(&pool, 101).await.unwrap(),
+        vec![(1.0, 120_000, 1_440_000), (2.0, 450_000, 1_440_000), (12.5, 30_000, 600_000)]
+    );
+    assert!(db::get_episode_progress_list(&pool, 999).await.unwrap().is_empty());
+
     // Saving the same episode again updates its row instead of adding one.
     db::update_watch_progress(&pool, &history(101, 1.0, 300_000, 1_440_000, 4000)).await.unwrap();
     assert_eq!(db::get_episode_progress(&pool, 101, 1.0).await.unwrap(), Some((300_000, 1_440_000)));
@@ -453,6 +460,31 @@ async fn unmarking_an_episode_drops_its_watch_days() {
     assert_eq!(db::get_watched_episodes(&pool, 303).await.unwrap(), vec![1.0]);
 }
 
+/// Bookmarks copied from a stand-in id keep the per-episode cap: the AniList id's own stay.
+#[tokio::test]
+async fn merged_stand_in_bookmarks_keep_the_per_episode_cap() {
+    use anix_lib::bookmarks::{self, MAX_BOOKMARKS_PER_EPISODE};
+    use anix_lib::catalogue::ids::{self, ExtIds, Site};
+    let pool = memory_db().await;
+    let real = 154_587;
+    let stand_in = ids::synthetic_id(Site::Mal, 52_991).unwrap() as i32;
+    for i in 0..MAX_BOOKMARKS_PER_EPISODE - 1 {
+        bookmarks::add(&pool, real, 1.0, i as f64, "own").await.unwrap();
+    }
+    for i in 0..3 {
+        bookmarks::add(&pool, stand_in, 1.0, 500.0 + i as f64, "stand-in").await.unwrap();
+    }
+    bookmarks::add(&pool, stand_in, 2.0, 5.0, "stand-in").await.unwrap();
+    ids::remember(&pool, &ExtIds { anilist: Some(real as i64), mal: Some(52_991), ..Default::default() }, 1).await.unwrap();
+    db::merge_stand_in_ids(&pool).await.unwrap();
+
+    let first = bookmarks::list(&pool, real, 1.0).await.unwrap();
+    assert_eq!(first.len(), MAX_BOOKMARKS_PER_EPISODE, "only up to the cap");
+    assert_eq!(first.iter().filter(|b| b.label == "own").count(), MAX_BOOKMARKS_PER_EPISODE - 1);
+    assert_eq!(bookmarks::list(&pool, real, 2.0).await.unwrap().len(), 1, "other episodes are copied");
+    assert_eq!(bookmarks::list(&pool, stand_in, 1.0).await.unwrap().len(), 3, "the stand-in rows stay");
+}
+
 #[tokio::test]
 async fn stand_in_rows_are_merged_into_the_anilist_id_once_it_is_known() {
     use anix_lib::catalogue::ids::{self, ExtIds, Site};
@@ -481,6 +513,7 @@ async fn stand_in_rows_are_merged_into_the_anilist_id_once_it_is_known() {
         .execute(&pool)
         .await
         .unwrap();
+    anix_lib::bookmarks::add(&pool, stand_in, 2.0, 300.0, "Stand-in mark").await.unwrap();
     // And some under the real id: an older, shorter episode 2, and a finished episode 4.
     db::update_watch_progress(&pool, &history(real, 2.0, 60_000, duration, 2_000)).await.unwrap();
     db::update_watch_progress(&pool, &history(real, 4.0, 1_430_000, duration, 1_500)).await.unwrap();
@@ -509,6 +542,8 @@ async fn stand_in_rows_are_merged_into_the_anilist_id_once_it_is_known() {
         assert_eq!(continuing.iter().map(|e| e.anilist_id).collect::<Vec<_>>(), vec![real]);
         assert_eq!(db::get_watchlist(&pool).await.unwrap().iter().map(|e| e.anilist_id).collect::<Vec<_>>(), vec![real]);
         assert!(db::is_in_watchlist(&pool, real).await.unwrap());
+        let marks = anix_lib::bookmarks::list(&pool, real, 2.0).await.unwrap();
+        assert_eq!(marks.iter().map(|m| (m.position_ms, m.label.as_str())).collect::<Vec<_>>(), vec![(300_000, "Stand-in mark")]);
         assert_eq!(db::list_notification_bells(&pool).await.unwrap().iter().map(|b| b.media_id).collect::<Vec<_>>(), vec![real as i64]);
         assert!(db::get_watched_history(&pool).await.unwrap().iter().all(|row| row.anilist_id == real));
         assert_eq!(
@@ -1179,5 +1214,32 @@ async fn a_database_from_a_newer_version_opens_and_keeps_what_it_added() {
     assert_eq!(db::get_episode_progress(&pool, 21, 1.0).await.unwrap(), Some((60_000, 1_440_000)), "progress is still read");
     db::update_watch_progress(&pool, &history(21, 2.0, 30_000, 1_440_000, 1_788_549_900_000)).await.expect("and written");
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM watch_history").await, 2);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn bookmarks_table_is_added_to_an_older_database_without_losing_rows() {
+    let tmp = TempDir::new("bookmarks_migrate");
+    let path = tmp.db_path();
+
+    // A database from before bookmarks existed: the old history layout with a row in it.
+    let old = raw_pool(&path).await;
+    sqlx::query(OLD_WATCH_HISTORY).execute(&old).await.expect("old schema");
+    sqlx::query("INSERT INTO watch_history (anilist_id, episode_number, title, updated_at) VALUES (5, 2.0, 'Show', 1788549737000)")
+        .execute(&old)
+        .await
+        .expect("old row");
+    old.close().await;
+
+    let pool = db::init_db_at(&path).await.expect("migrate");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM watch_history").await, 1);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM episode_bookmarks").await, 0);
+    anix_lib::bookmarks::add(&pool, 5, 2.0, 90.0, "keep me").await.unwrap();
+    pool.close().await;
+
+    // Opening again only adds what is missing: the bookmark and the history row survive.
+    let pool = db::init_db_at(&path).await.expect("reopen");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM episode_bookmarks").await, 1);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM watch_history").await, 1);
     pool.close().await;
 }

@@ -7,10 +7,21 @@ import { formatTime, sameEpisode } from './format';
 import { IconButton } from './IconButton';
 import { MiniPlayerChrome } from './MiniPlayerChrome';
 import { MpvMedia } from './mpvMedia';
-import { AUDIO_MODES, PlayerControls } from './PlayerControls';
+import { PlayerControls } from './PlayerControls';
 import type { EpisodeStep } from './PlayerControls';
 import { PlayerSettingsPanel } from './PlayerSettingsPanel';
 import { PauseDetails, PlayerClock } from './PlayerTopBar';
+import { PlayerProgressLine } from './PlayerTimeline';
+import { EpisodeActionsMenu } from '../EpisodeActionsMenu';
+import type { MenuAction } from '../EpisodeActionsMenu';
+import { cycleAbLoop, loopJump, NO_LOOP } from '../../lib/abLoop';
+import type { AbLoop } from '../../lib/abLoop';
+import { nudge, signedSeconds } from '../../lib/playerKeys';
+import { stackSeek } from '../../lib/seekStack';
+import type { SeekStack } from '../../lib/seekStack';
+import { timelineRanges } from '../../lib/timelineRanges';
+import { wheelSteps } from '../../lib/wheelVolume';
+import type { WheelState } from '../../lib/wheelVolume';
 import {
   countdownLabel,
   HOLD_RATE,
@@ -20,7 +31,7 @@ import {
   SKIP_COUNTDOWN_SECONDS,
   stepSpeed,
 } from './playerLogic';
-import { watchStall } from '../../lib/stall';
+import { END_SLACK_S, watchStall } from '../../lib/stall';
 import type { StallWatch } from '../../lib/stall';
 import { SecondarySubtitle } from './SecondarySubtitle';
 import type { FeedbackMessage } from './PlayerFeedback';
@@ -28,11 +39,23 @@ import type { PlayerMenuOption } from './PlayerSettingsPanel';
 import { PlayerStatus } from './PlayerStatus';
 import type { PlayerStatusAction } from './PlayerStatus';
 import { PlayerTopBar } from './PlayerTopBar';
+import { backgroundCss, cueRule, fontFamilyCss } from '../../lib/subtitleStyle';
 import { SubtitleSettingsModal } from '../SubtitleSettingsModal';
+import { SubtitleTools } from './SubtitleTools';
+import { BookmarksSection } from './BookmarksSection';
+import { PauseExtras } from './PauseExtras';
+import { useBookmarks } from '../../hooks/useBookmarks';
+import { useRewindSubs } from '../../hooks/useRewindSubs';
+import { useShowChoices } from '../../hooks/useShowChoices';
+import { bookmarkTicks, nearBookmark } from '../../lib/bookmarks';
+import { lastLineStart, linesFrom, nextLineStart, previousLineStart, syncedDelayMs } from '../../lib/subtitleLines';
 import { WatchPartyDialog } from '../party/WatchPartyDialog';
 import { errorMessage } from '../ui/ErrorState';
 import { useAutoHide } from '../../hooks/useAutoHide';
-import { useDialogueBoost } from '../../hooks/useDialogueBoost';
+import { usePlayerExtras } from '../../hooks/usePlayerExtras';
+import { StatsOverlay } from './StatsOverlay';
+import { ScreenshotToast } from './ScreenshotToast';
+import { clampLevel, elementVolume, levelFromElement, stepLevel } from '../../lib/volumeBoost';
 import { sendMpv, useMpvEngine } from '../../hooks/useEmbeddedMpv';
 import { useLanguagePrefs } from '../../hooks/useLanguagePrefs';
 import { useResumePosition } from '../../hooks/useLibrary';
@@ -46,17 +69,23 @@ import { usePlayerShortcuts } from '../../hooks/usePlayerShortcuts';
 import { useSkipTimes } from '../../hooks/useProviders';
 import { useFunMode, useMemeLevel, useSettings } from '../../hooks/useSettings';
 import { Meme, useHighModule } from '../meme/Meme';
-import { useStoredChoice } from '../../hooks/useStoredChoice';
 import { useSubtitleDrop } from '../../hooks/useSubtitleDrop';
 import { useDesktopStatus } from '../../hooks/useSystem';
-import { hasSkipTimes, useSkipSegments } from '../../hooks/useSkipSegments';
-import type { AutoSkip } from '../../hooks/useSkipSegments';
-import { SUBTITLES_OFF, useSubtitleTracks } from '../../hooks/useSubtitleTracks';
+import { hasSkipTimes, skipSegments, useSkipSegments } from '../../hooks/useSkipSegments';
+import type { SkipModes } from '../../hooks/useSkipSegments';
+import { useUpNext } from '../../hooks/useUpNext';
+import { upNextStart } from '../../lib/upNext';
+import { UpNextCard } from './UpNextCard';
+import type { UpNextInfo } from './UpNextCard';
+import { ResumeToast } from './ResumeToast';
+import { SleepChip, useSleepDue } from './SleepChip';
+import { sleepDue } from '../../lib/sleepTimer';
+import { defaultSubtitleIndex, SUBTITLES_OFF, useSubtitleTracks } from '../../hooks/useSubtitleTracks';
 import { useWatchProgress } from '../../hooks/useWatchProgress';
 import { useWatchParty } from '../../hooks/useWatchParty';
 import { usePlayerStore } from '../../stores/playerStore';
-import { t } from '../../i18n';
-import type { SourcesResult } from '../../types';
+import { t, type TKey } from '../../i18n';
+import type { SourcesResult, SubtitleItem } from '../../types';
 
 export interface VideoPlayerProps {
   anilistId: number;
@@ -79,7 +108,10 @@ export interface VideoPlayerProps {
   loadKey: string | number;
 
   autoplay: boolean;
-  autoSkip: AutoSkip;
+  /** What each skippable part does (off, a button, or by itself). */
+  skipModes: SkipModes;
+  /** The jump offered when no skip times are known, seconds. */
+  fallbackSeconds: number;
   externalPlayer: 'mpv' | 'vlc';
   /** Embedded mpv draws the video under the page; 'web' plays it in a `<video>`. */
   engineKind: 'web' | 'mpv';
@@ -91,7 +123,12 @@ export interface VideoPlayerProps {
   previous: EpisodeStep | null;
   next: EpisodeStep | null;
   queuedCount: number;
-  onEnded: () => void;
+  /** The episode played to its end (or its end card ran out): go on as autoplay says. True when it paused to ask "Still watching?". */
+  onEnded: () => boolean;
+  /** What comes after this episode, for the end card; null when nothing does. */
+  upNext: UpNextInfo | null;
+  /** The end of the episode is near: get the next one's stream ready. */
+  onLookAhead: () => void;
 
   onBack: () => void;
   onOpenEpisodes: () => void;
@@ -124,10 +161,19 @@ interface ExternalPlayerProgress {
 }
 
 /** A watch party guest follows the host's position, so it skips nothing by itself. */
-const NO_AUTO_SKIP: AutoSkip = { intro: false, outro: false };
+const NO_SKIP: SkipModes = { intro: 'off', outro: 'off', recap: 'off' };
+const NO_SUBTITLES: SubtitleItem[] = [];
 
 /** The bars and the cursor hide after this long without mouse or keyboard activity. */
 const CHROME_IDLE_MS = 2500;
+
+/** One wheel step over the picture changes the volume by this much (mpv's default is 2 %). */
+const WHEEL_VOLUME_STEP = 0.02;
+/** How often an A-B loop or a looped episode checks the playhead, and how near the end counts as the end. */
+const LOOP_CHECK_MS = 100;
+const LOOP_END_MARGIN_S = 0.35;
+const SUBTITLE_DELAY_STEP_MS = 100;
+const SUBTITLE_DELAY_LIMIT_MS = 5000;
 
 /** Saved positions this close to the end, or to the start, are not resumed. */
 const RESUME_END_FRACTION = 0.95;
@@ -145,6 +191,14 @@ function resumeStart(saved: [number, number] | null | undefined): { time: number
     ? { time: position, verified: true }
     : { time: 0, verified: true };
 }
+
+const SKIP_KEY = { intro: 'videoPlayer.skipIntro', outro: 'videoPlayer.skipEnding', recap: 'playerEnd.skipRecap' } as const;
+const SKIP_IN_KEY = { intro: 'videoPlayer.skipIntroIn', outro: 'videoPlayer.skipEndingIn', recap: 'playerEnd.skipRecapIn' } as const;
+const SKIP_ANNOUNCE_KEY = {
+  intro: 'videoPlayer.skippingIntroAnnounce',
+  outro: 'videoPlayer.skippingEndingAnnounce',
+  recap: 'playerEnd.skippingRecapAnnounce',
+} as const;
 
 function qualityMenu(levels: QualityLevel[], activeLevel: number): PlayerMenuOption[] {
   if (levels.length < 2) return [];
@@ -183,7 +237,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   proxyBase,
   loadKey,
   autoplay,
-  autoSkip,
+  skipModes,
+  fallbackSeconds,
   externalPlayer,
   engineKind,
   onEngineFail,
@@ -192,6 +247,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   next,
   queuedCount,
   onEnded,
+  upNext,
+  onLookAhead,
   onBack,
   onOpenEpisodes,
   onOpenServers,
@@ -227,6 +284,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // A dub starts in the first preferred dub language the stream has, a sub in Japanese.
   const preferredAudioLanguages = category === 'dub' ? settings?.preferred_dub_languages ?? [] : ['ja'];
   const wantedHeight = wantedHeightOf(settings?.streaming_resolution);
+  // A minutes sleep timer that ran out while no episode was on screen (the next one was loading)
+  // keeps this one paused; one running out later pauses it too (`useSleepDue` below).
+  const [sleptOut, setSleptOut] = useState(() => sleepDue(usePlayerStore.getState().sleepTimer, Date.now()));
+  const startPlaying = autoplay && !sleptOut;
   const webEngine = usePlayerEngine({
     videoRef: elementRef,
     streams: sources.streams,
@@ -234,19 +295,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     enabled: !isMpv && !resume.isPending,
     startAt: start.time,
     startVerified: start.verified,
-    autoplay,
+    autoplay: startPlaying,
     preferredAudioLanguages,
     wantedHeight,
   });
+  // Subtitle files the viewer picked from disk join the provider's, for this load of the sources.
+  const [pickedState, setPickedState] = useState<{ from: SourcesResult; items: SubtitleItem[] }>({ from: sources, items: [] });
+  const pickedSubtitles = pickedState.from === sources ? pickedState.items : NO_SUBTITLES;
+  const allSubtitles = useMemo(
+    () => (pickedSubtitles.length === 0 ? sources.subtitles : [...sources.subtitles, ...pickedSubtitles]),
+    [sources.subtitles, pickedSubtitles]
+  );
   const mpvEngine = useMpvEngine({
     media: mpvMedia,
     streams: sources.streams,
-    subtitles: sources.subtitles,
+    subtitles: allSubtitles,
     proxyBase,
     enabled: isMpv && !resume.isPending,
     startAt: start.time,
     startVerified: start.verified,
-    autoplay,
+    autoplay: startPlaying,
     preferredAudioLanguages,
     wantedHeight,
     subtitleLanguages: languagePrefs.sub,
@@ -288,7 +356,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const subtitleFontSize = usePlayerStore((s) => s.subtitleFontSize);
   const subtitleRaise = usePlayerStore((s) => s.subtitleRaise);
   const subtitleColor = usePlayerStore((s) => s.subtitleColor);
-  const subtitleBackground = usePlayerStore((s) => s.subtitleBackground);
+  const subtitleBackgroundOn = usePlayerStore((s) => s.subtitleBackgroundOn);
+  const subtitleBackgroundColor = usePlayerStore((s) => s.subtitleBackgroundColor);
+  const subtitleBackgroundOpacity = usePlayerStore((s) => s.subtitleBackgroundOpacity);
+  const subtitleFont = usePlayerStore((s) => s.subtitleFont);
+  const subtitleBackground = backgroundCss(subtitleBackgroundOn, subtitleBackgroundColor, subtitleBackgroundOpacity);
   const subtitleDelayMs = usePlayerStore((s) => s.subtitleDelayMs);
   const secondaryFontSize = usePlayerStore((s) => s.secondarySubtitleFontSize);
   const screenFit = usePlayerStore((s) => s.screenFit);
@@ -310,7 +382,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const webSubtitles = useSubtitleTracks({
     videoRef: elementRef,
-    subtitles: sources.subtitles,
+    subtitles: allSubtitles,
     stream: engine.stream,
     proxyBase,
     usesHls: engine.usesHls,
@@ -327,6 +399,56 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const selectSubtitle = subtitles.select;
   selectSubtitleRef.current = selectSubtitle;
 
+  // A subtitle file from disk: the backend opens the picker and hands back a proxy link, so
+  // the page never sees a path and both engines load it like a provider's file.
+  const [pickedSelect, setPickedSelect] = useState<string | null>(null);
+  const pickSubtitleFile = async () => {
+    try {
+      const item = await invoke<SubtitleItem | null>('pick_subtitle_file');
+      if (!item) return;
+      const known = allSubtitles.findIndex((sub) => sub.url === item.url);
+      if (known === -1) setPickedState({ from: sources, items: [...pickedSubtitles, item] });
+      setPickedSelect(`ext:${known === -1 ? allSubtitles.length : known}`);
+    } catch (err) {
+      notify({ text: t('playerTracks.pickFailed', { error: errorMessage(err) }), tone: 'error' });
+    }
+  };
+  // Shown once the list has the new file (mpv adds it by its position in the list).
+  useEffect(() => {
+    const option = pickedSelect === null ? undefined : subtitles.options.find((o) => o.id === pickedSelect);
+    if (!option) return;
+    setPickedSelect(null);
+    selectSubtitle(option.id);
+    notify({ text: t('videoPlayer.subtitlesNamed', { name: option.label }) });
+  }, [pickedSelect, subtitles.options, selectSubtitle, notify]);
+
+  // Per-show choices, and "rewind shows subtitles" (a short jump back shows them for 10 s).
+  const episodeLoad = `${anilistId}:${episodeNumber}:${loadKey}`;
+  const showChoices = useShowChoices({
+    anilistId,
+    category,
+    episodeKey: episodeLoad,
+    ready: engine.phase === 'ready',
+    subtitleOptions: subtitles.options,
+    selectedSubtitle: subtitles.selectedId,
+    selectSubtitle,
+    audioTracks: engine.audioTracks,
+    audioTrack: engine.audioTrack,
+    selectAudioTrack: engine.selectAudioTrack,
+    delayMs: subtitleDelayMs,
+    setDelayMs: (delayMs) => usePlayerStore.getState().setSubtitleDelayMs(delayMs),
+  });
+  const wantedSubtitle = defaultSubtitleIndex(allSubtitles, languagePrefs.sub);
+  const rewindOn = usePlayerStore((s) => s.rewindSubtitles);
+  const rewindSubs = useRewindSubs({
+    enabled: rewindOn,
+    selectedId: subtitles.selectedId,
+    optionIds: subtitles.options.map((o) => o.id),
+    fallbackId: wantedSubtitle >= 0 ? `ext:${wantedSubtitle}` : null,
+    select: selectSubtitle,
+    resetKey: episodeLoad,
+  });
+
   // The optional second subtitle, from the same files, drawn at the top of the picture.
   const [webSecondaryId, setWebSecondaryId] = useState(SUBTITLES_OFF);
   const secondaryId = isMpv ? mpvEngine.selectedSecondary : webSecondaryId;
@@ -340,8 +462,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   );
   const secondarySrc = isMpv || webSecondaryId === SUBTITLES_OFF ? null : webSubtitles.fileSrc(webSecondaryId);
 
-  const [audioMode, setAudioMode] = useStoredChoice('player-audio-mode', AUDIO_MODES, 'normal');
-  useDialogueBoost(elementRef, !isMpv && audioMode === 'boost');
+  const volumeLevel = usePlayerStore((s) => s.volume);
+  const extras = usePlayerExtras({
+    videoRef,
+    elementRef,
+    isMpv,
+    episodeKey: `${episodeNumber}:${loadKey}`,
+    title: animeTitle,
+    episodeNumber,
+    notify,
+  });
 
   const miniPlayer = useMiniPlayer();
   const [pictureInPicture] = useState(() => supportsPictureInPicture(document.createElement('video')));
@@ -357,8 +487,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const aniSkip = useSkipTimes(malId, episodeNumber, episodeLength, aniSkipPossible);
   // The fixed jump is only offered once it is clear that no skip times will come.
   const skipLookupDone = !aniSkipPossible || aniSkip.isFetched;
-  const skip = useSkipSegments(videoRef, providerSkip ?? aniSkip.data, guest ? NO_AUTO_SKIP : autoSkip, skipLookupDone, (kind) =>
-    notify({ text: kind === 'intro' ? t('videoPlayer.skippedIntro') : t('videoPlayer.skippedEnding') })
+  const skipTimes = providerSkip ?? aniSkip.data;
+  const skip = useSkipSegments(
+    videoRef,
+    skipTimes,
+    guest ? NO_SKIP : skipModes,
+    skipLookupDone,
+    (kind) =>
+      notify({
+        text: t(kind === 'intro' ? 'videoPlayer.skippedIntro' : kind === 'outro' ? 'videoPlayer.skippedEnding' : 'playerEnd.skippedRecap'),
+      }),
+    fallbackSeconds
   );
 
   useWatchProgress(videoRef, {
@@ -373,11 +512,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const [subtitleSettingsOpen, setSubtitleSettingsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const panelOpen = subtitleSettingsOpen || settingsOpen || partyOpen || overlayOpen;
+  // Right-click menu: where it opens, and what had focus (it gets it back).
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; returnTo: HTMLElement | null } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  // A-B loop and loop episode last for this episode only.
+  const [abLoop, setAbLoop] = useState<AbLoop>(NO_LOOP);
+  const [loopEpisode, setLoopEpisode] = useState(false);
+  // "Sleep: end of episode" wins over looping: the episode ends there.
+  const sleepEpisode = usePlayerStore((s) => s.sleepTimer?.kind === 'episode');
+  const loopsEpisode = loopEpisode && !sleepEpisode;
+  const panelOpen = subtitleSettingsOpen || settingsOpen || partyOpen || overlayOpen || menu !== null;
   const chrome = useAutoHide((media.playing || engine.rebuffering) && engine.phase === 'ready' && !panelOpen, CHROME_IDLE_MS);
 
+  // The end of the episode: the end card's countdown running out or the video ending, once.
+  const advanced = useRef(false);
+  const upNextRef = useRef<{ cancelled: () => boolean }>({ cancelled: () => false });
   const onEndedRef = useRef(onEnded);
-  onEndedRef.current = guest ? () => {} : onEnded;
+  onEndedRef.current = guest
+    ? () => false
+    : loopsEpisode || abLoop.b !== null
+      ? () => {
+          // An A-B loop whose B lies past where playback ended goes back to A, not on.
+          seekTo(abLoop.b !== null ? (abLoop.a ?? 0) : 0);
+          engine.play();
+          return false;
+        }
+      : () => {
+          if (advanced.current || upNextRef.current.cancelled()) return false;
+          advanced.current = true;
+          const asked = onEnded();
+          if (asked) engine.pause();
+          return asked;
+        };
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -393,38 +559,72 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => video.removeEventListener('ended', handleEnded);
   }, []);
 
+  // The end card: from the ending's start (or the last seconds) until the episode is over.
+  const upNextCardOn = usePlayerStore((s) => s.upNextCard);
+  const upNextSeconds = usePlayerStore((s) => s.upNextSeconds);
+  const endingSegment = useMemo(() => skipSegments(skipTimes).find((segment) => segment.kind === 'outro') ?? null, [skipTimes]);
+  const upNextPlan = upNextStart({
+    duration: media.duration,
+    edStart: endingSegment?.start,
+    edEnd: endingSegment?.end,
+    mixedEdEnd: skipTimes?.mixed_outro_end,
+  });
+  // A loop (episode, or A-B with its B set) replays here: no card and no advance.
+  const looping = loopsEpisode || abLoop.b !== null;
+  const endCard = useUpNext({
+    videoRef,
+    start: upNextPlan?.at ?? null,
+    enabled: upNext !== null && upNextCardOn && !looping && !guest && !miniPlayer.mini && !sleepEpisode && engine.phase === 'ready',
+    // A post-credits scene: the card waits and the episode's real end goes on.
+    auto: upNext?.auto === true && !upNextPlan?.postCredits,
+    seconds: upNextSeconds,
+    onDue: () => onEndedRef.current(),
+    // The next episode's streams are asked for while the ending plays.
+    reachAt: !guest && !looping && upNext && (upNextCardOn || upNext.auto) ? upNextPlan?.lookAt ?? null : null,
+    onReach: onLookAhead,
+  });
+  upNextRef.current = endCard;
+
   const seekTo = useCallback((time: number) => {
     const video = videoRef.current;
     if (video && Number.isFinite(time)) video.currentTime = Math.max(0, time);
   }, []);
 
+  const seekStackRef = useRef<SeekStack | null>(null);
   const seekBy = useCallback(
     (seconds: number) => {
       const video = videoRef.current;
       if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
       video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + seconds));
+      if (seconds < 0) rewindSubs();
+      // Presses in a row show one pill with their sum.
+      const stacked = stackSeek(seekStackRef.current, seconds, Date.now());
+      seekStackRef.current = stacked;
       notify({
-        text: t(seconds > 0 ? 'videoPlayer.seekForward' : 'videoPlayer.seekBack', { seconds: Math.abs(seconds) }),
-        side: seconds > 0 ? 'right' : 'left',
+        text: t(stacked.total > 0 ? 'videoPlayer.seekForward' : 'videoPlayer.seekBack', { seconds: Math.abs(stacked.total) }),
+        side: stacked.total > 0 ? 'right' : 'left',
       });
     },
-    [notify]
+    [notify, rewindSubs]
   );
 
   // Volume and mute are written to the element only; the UI follows its `volumechange`.
   const setVolume = useCallback((volume: number) => {
     const video = videoRef.current;
     if (!video) return;
-    const next = Math.min(1, Math.max(0, Math.round(volume * 100) / 100));
-    video.volume = next;
+    // The level goes up to 130 %. An element takes at most 1 (the rest is a Web Audio gain), so the
+    // store gets the level first; embedded mpv takes all of it.
+    const next = clampLevel(Math.round(volume * 100) / 100);
+    usePlayerStore.getState().setVolume(next, video.muted);
+    video.volume = isMpv ? next : elementVolume(next);
     if (next > 0 && video.muted) video.muted = false;
-  }, []);
+  }, [isMpv]);
 
   const volumeBy = useCallback(
     (delta: number) => {
       const video = videoRef.current;
       if (!video) return;
-      const next = Math.min(1, Math.max(0, (video.muted ? 0 : video.volume) + delta));
+      const next = stepLevel(video.muted ? 0 : usePlayerStore.getState().volume, delta);
       setVolume(next);
       notify({ text: t('videoPlayer.volumePercent', { percent: Math.round(next * 100) }) });
     },
@@ -437,7 +637,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (video.muted || video.volume === 0) {
       video.muted = false;
       if (video.volume === 0) video.volume = 0.5;
-      notify({ text: t('videoPlayer.volumePercent', { percent: Math.round(video.volume * 100) }) });
+      notify({ text: t('videoPlayer.volumePercent', { percent: Math.round(levelFromElement(video.volume, usePlayerStore.getState().volume) * 100) }) });
     } else {
       video.muted = true;
       notify({ text: t('videoPlayer.muted') });
@@ -481,6 +681,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleSelectSubtitle = useCallback(
     (id: string) => {
       selectSubtitle(id);
+      showChoices.rememberSubtitle(id);
       const option = subtitles.options.find((o) => o.id === id);
       notify({
         text:
@@ -491,7 +692,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               : t('videoPlayer.subtitlesOn'),
       });
     },
-    [selectSubtitle, subtitles.options, notify]
+    [selectSubtitle, showChoices.rememberSubtitle, subtitles.options, notify]
   );
 
   const handleSubtitleError = useCallback(() => {
@@ -544,7 +745,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!stream) return;
     // The subtitle shown here goes first so the external player starts with it.
     const selected = subtitles.selectedId.startsWith('ext:') ? Number(subtitles.selectedId.slice(4)) : -1;
-    const ordered = sources.subtitles
+    const ordered = allSubtitles
       .map((sub, index) => ({ sub, index }))
       .sort((a, b) => Number(b.index === selected) - Number(a.index === selected))
       .map(({ sub }) => ({ url: sub.url, language: sub.language }));
@@ -676,17 +877,167 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     Promise.resolve(request).catch(() => notify({ text: t('videoPlayer.pipUnavailable'), tone: 'error' }));
   }, [notify]);
 
+  // The new keys. Loops and jumps change playback, so they are the host's; subtitles are the viewer's own.
+  const lastSubtitle = useRef<string | null>(null);
+  if (subtitles.selectedId !== SUBTITLES_OFF) lastSubtitle.current = subtitles.selectedId;
+  const toggleSubtitles = () => {
+    if (subtitles.selectedId !== SUBTITLES_OFF) return handleSelectSubtitle(SUBTITLES_OFF);
+    const choices = subtitles.options.filter((o) => o.id !== SUBTITLES_OFF);
+    const back = choices.find((o) => o.id === lastSubtitle.current) ?? choices[0];
+    if (back) handleSelectSubtitle(back.id);
+    else notify({ text: t('playerInput.noSubtitles') });
+  };
+  const jumpTo = (fraction: number) => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
+    seekTo(video.duration * fraction);
+    notify({ text: t('playerInput.jumpedTo', { percent: Math.round(fraction * 100) }) });
+  };
+  const resetSpeed = () => {
+    setRate(1);
+    notify({ text: t('videoPlayer.speed', { rate: 1 }) });
+  };
+  const subtitleDelayBy = (direction: 1 | -1) => {
+    const player = usePlayerStore.getState();
+    const next = nudge(player.subtitleDelayMs, direction * SUBTITLE_DELAY_STEP_MS, -SUBTITLE_DELAY_LIMIT_MS, SUBTITLE_DELAY_LIMIT_MS);
+    player.setSubtitleDelayMs(next);
+    notify({ text: t('playerInput.subtitleDelay', { seconds: signedSeconds(next) }) });
+  };
+  // Subtitle lines. mpv does the jump and the sync itself (`sub-seek`, `sub-step`) and reports
+  // the new delay (see the listener below); the web player reads the cues of the shown track.
+  const webLineStarts = (): number[] => {
+    const tracks = videoRef.current?.textTracks;
+    for (let i = 0; tracks && i < tracks.length; i++) {
+      const cues = tracks[i].mode === 'showing' ? tracks[i].cues : null;
+      if (cues) return linesFrom(Array.from(cues, (cue) => cue.startTime));
+    }
+    return [];
+  };
+  const subtitleLineBy = (direction: 1 | -1) => {
+    if (subtitles.selectedId === SUBTITLES_OFF) return notify({ text: t('playerTracks.turnOnFirst') });
+    if (isMpv) return sendMpv({ action: 'sub_seek', direction });
+    const now = videoRef.current?.currentTime ?? 0;
+    const starts = webLineStarts();
+    const target = direction < 0 ? previousLineStart(starts, now) : nextLineStart(starts, now);
+    if (target === null) return notify({ text: t('playerTracks.noLines') });
+    seekTo(target);
+  };
+  // Jumping to a line seeks, so in a watch party only the host may.
+  const lineBy = hostOnly(subtitleLineBy);
+  const syncSubtitles = (which: 'this' | 'next') => {
+    if (subtitles.selectedId === SUBTITLES_OFF) return notify({ text: t('playerTracks.turnOnFirst') });
+    // libass counts from the line on screen: 0 is that line (or the last one), as lastLineStart.
+    if (isMpv) return sendMpv({ action: 'sub_step', direction: which === 'next' ? 1 : 0 });
+    const now = videoRef.current?.currentTime ?? 0;
+    const starts = webLineStarts();
+    const line = which === 'next' ? nextLineStart(starts, now) : lastLineStart(starts, now);
+    if (line === null) return notify({ text: t('playerTracks.noLines') });
+    const player = usePlayerStore.getState();
+    const next = syncedDelayMs(player.subtitleDelayMs, line, now);
+    player.setSubtitleDelayMs(next);
+    notify({ text: t('playerInput.subtitleDelay', { seconds: signedSeconds(next) }) });
+  };
+  const subtitleSizeBy = (direction: 1 | -1) => {
+    const player = usePlayerStore.getState();
+    const next = nudge(player.subtitleFontSize, direction * 2, 12, 40);
+    player.setSubtitleFontSize(next);
+    notify({ text: t('playerInput.subtitleSize', { value: next }) });
+  };
+  const subtitleHeightBy = (direction: 1 | -1) => {
+    const player = usePlayerStore.getState();
+    const next = nudge(player.subtitleRaise, direction * 2, 0, 40);
+    player.setSubtitleRaise(next);
+    notify({ text: t('playerInput.subtitleHeight', { value: next }) });
+  };
+  // Bookmarks of this episode: the host adds, deletes and jumps (a guest follows the host's position).
+  const bookmarkStore = useBookmarks(anilistId, episodeNumber);
+  const addBookmark = (label = '') => {
+    const seconds = videoRef.current?.currentTime ?? 0;
+    if (nearBookmark(bookmarkStore.bookmarks, seconds)) return notify({ text: t('playerTracks.bookmarkExists') });
+    bookmarkStore.add.mutate(
+      { seconds, label },
+      {
+        onSuccess: () => notify({ text: t('playerTracks.bookmarkAdded', { time: formatTime(seconds) }) }),
+        onError: (err) => notify({ text: t('playerTracks.bookmarkFailed', { error: errorMessage(err) }), tone: 'error' }),
+      }
+    );
+  };
+  const seekTicks = useMemo(() => bookmarkTicks(bookmarkStore.bookmarks, media.duration), [bookmarkStore.bookmarks, media.duration]);
+  const toggleAbLoop = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    const next = cycleAbLoop(abLoop, video.currentTime);
+    if (next === abLoop) return notify({ text: t('playerInput.loopTooShort') });
+    setAbLoop(next);
+    notify({
+      text:
+        next.a === null
+          ? t('playerInput.loopCleared')
+          : next.b === null
+            ? t('playerInput.loopStart', { time: formatTime(next.a) })
+            : t('playerInput.loopRange', { from: formatTime(next.a), to: formatTime(next.b) }),
+    });
+  };
+  const toggleLoopEpisode = () => {
+    setLoopEpisode(!loopEpisode);
+    notify({ text: t(loopEpisode ? 'playerInput.loopEpisodeOff' : 'playerInput.loopEpisodeOn') });
+  };
+  // New episode, new loops.
+  const episodeKey = `${episodeNumber}:${loadKey}`;
+  useEffect(() => {
+    setAbLoop(NO_LOOP);
+    setLoopEpisode(false);
+  }, [episodeKey]);
+  // Jump back at B (or at the end of a looped episode). shortcut: polled every 100 ms because
+  // `timeupdate` is too coarse; upgrade to mpv's own ab-loop if a loop must be frame exact.
+  useEffect(() => {
+    if (abLoop.b === null && !loopsEpisode) return;
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video) return;
+      const jump = loopJump(abLoop, video.currentTime);
+      if (jump !== null) seekTo(jump);
+      else if (loopsEpisode && !video.paused && video.duration > 0 && video.duration - video.currentTime < LOOP_END_MARGIN_S) seekTo(0);
+    }, LOOP_CHECK_MS);
+    return () => window.clearInterval(timer);
+  }, [abLoop, loopsEpisode, seekTo]);
+
   usePlayerShortcuts({
+    toggleSubtitles,
+    jumpTo: hostOnly(jumpTo),
+    resetSpeed: hostOnly(resetSpeed),
+    frameStep: hostOnly(extras.frameStep),
+    screenshot: () => void extras.screenshot(isMpv),
+    toggleStats: extras.toggleStats,
+    subtitleDelayBy,
+    subtitleSizeBy,
+    subtitleHeightBy,
+    subtitleLineBy: lineBy,
+    syncSubtitles,
+    addBookmark: hostOnly(() => addBookmark()),
+    cycleAbLoop: hostOnly(toggleAbLoop),
     speedBy: hostOnly(speedBy),
     holdStart: hostOnly(holdStart),
     holdEnd,
     confirmSkip: () => {
       if (guest) return false;
-      if (skip.countdown === null) return false;
-      skip.skipActive();
+      if (skip.countdown !== null) {
+        skip.skipActive();
+        return true;
+      }
+      // The end card: Enter plays what is next.
+      if (!endCard.shown || !upNext) return false;
+      upNext.play();
       return true;
     },
-    cancelSkip: skip.cancelCountdown,
+    cancelSkip: () => {
+      if (skip.cancelCountdown()) return true;
+      // The end card: Esc cancels the countdown, or hides a card that was only waiting.
+      if (!endCard.shown) return false;
+      if (endCard.left !== null) endCard.cancel();
+      else endCard.watchCredits();
+      return true;
+    },
     togglePlay: hostOnly(engine.togglePlay),
     seekBy: hostOnly(seekBy),
     volumeBy,
@@ -698,17 +1049,136 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     toggleMiniPlayer: miniPlayer.toggle,
   });
 
-  // Embedded mpv: the page's choices applied to mpv.
+  // Mouse on the picture. Play/pause is the host's; fullscreen, volume and the menu are the viewer's own.
+  const togglePlayFromPicture = hostOnly(engine.togglePlay);
+  const pictureProps = {
+    // The second click of a double-click undoes the first one's play/pause, so only fullscreen changes.
+    onClick: (e: React.MouseEvent) => {
+      if (guest && e.detail > 1) return;
+      togglePlayFromPicture();
+    },
+    onDoubleClick: () => {
+      if (!miniPlayer.mini) onToggleFullscreen();
+    },
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      if (miniPlayer.mini) return;
+      const focused = document.activeElement;
+      setMenu({ at: { x: e.clientX, y: e.clientY }, returnTo: focused instanceof HTMLElement ? focused : null });
+    },
+  };
+  const latest = useRef({ volumeBy, previous, next, guest, hostControls });
+  latest.current = { volumeBy, previous, next, guest, hostControls };
   useEffect(() => {
-    if (isMpv) sendMpv({ action: 'set_sub_delay', seconds: subtitleDelayMs / 1000 });
+    const picture: HTMLElement | null = isMpv ? regionRef.current : videoRef.current;
+    const root = rootRef.current;
+    if (!picture || !root) return;
+    let wheel: WheelState = { sum: 0, at: 0 };
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      e.preventDefault();
+      const result = wheelSteps(wheel, e.deltaY, e.deltaMode, e.timeStamp);
+      wheel = result.state;
+      if (result.steps !== 0) latest.current.volumeBy(result.steps * WHEEL_VOLUME_STEP);
+    };
+    // Mouse back / forward = previous / next episode. They are also kept from reaching the
+    // webview's own history (the Watch screen uses it); whether WebKitGTK sends them there is unverified.
+    const onButton = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      if (e.type !== 'mouseup') return;
+      const { guest: isGuest, previous: before, next: after, hostControls: explain } = latest.current;
+      if (isGuest) explain();
+      else (e.button === 3 ? before : after)?.onClick();
+    };
+    picture.addEventListener('wheel', onWheel, { passive: false });
+    const buttonEvents = ['mousedown', 'mouseup', 'auxclick'] as const;
+    buttonEvents.forEach((name) => root.addEventListener(name, onButton));
+    return () => {
+      picture.removeEventListener('wheel', onWheel);
+      buttonEvents.forEach((name) => root.removeEventListener(name, onButton));
+    };
+  }, [isMpv]);
+
+  const copyTime = () => {
+    const time = formatTime(videoRef.current?.currentTime ?? 0);
+    navigator.clipboard.writeText(time).then(
+      () => notify({ text: t('playerInput.timeCopied', { time }) }),
+      () => notify({ text: t('playerInput.copyFailed'), tone: 'error' })
+    );
+  };
+  const menuActions: MenuAction[] = [
+    { label: t(media.playing ? 'playerInput.menuPause' : 'playerInput.menuPlay'), onSelect: hostOnly(engine.togglePlay) },
+    { label: t(isFullscreen ? 'playerInput.menuExitFullscreen' : 'playerInput.menuFullscreen'), onSelect: onToggleFullscreen },
+    { label: t(subtitles.selectedId !== SUBTITLES_OFF ? 'playerInput.menuSubtitlesOff' : 'playerInput.menuSubtitlesOn'), onSelect: toggleSubtitles },
+    { label: t('playerInput.menuLoopEpisode'), checked: loopEpisode, onSelect: hostOnly(toggleLoopEpisode) },
+    {
+      label: t(abLoop.a === null ? 'playerInput.menuLoopA' : abLoop.b === null ? 'playerInput.menuLoopB' : 'playerInput.menuLoopClear'),
+      onSelect: hostOnly(toggleAbLoop),
+    },
+    { label: t('playerTracks.menuBookmark'), onSelect: hostOnly(() => addBookmark()) },
+    { label: t('playerInput.menuCopyTime'), onSelect: copyTime },
+    ...(isMpv ? [{ label: t('playerPicture.menuShotSubs'), onSelect: () => void extras.screenshot(true) }] : []),
+    { label: t(isMpv ? 'playerPicture.menuShotVideo' : 'playerPicture.menuShot'), onSelect: () => void extras.screenshot(false) },
+    { label: t('playerPicture.menuStats'), checked: extras.statsOpen, onSelect: extras.toggleStats },
+    { label: t('playerInput.menuSettings'), onSelect: () => setSettingsOpen(true) },
+  ];
+  const seekRanges = useMemo(
+    () => timelineRanges(providerSkip ?? aniSkip.data, media.duration),
+    [providerSkip, aniSkip.data, media.duration]
+  );
+  const progressLine = usePlayerStore((s) => s.progressLine);
+  // Sleep timer: a minutes timer pauses the video when it runs out; the end-of-episode one is
+  // handled where the episode ends (Watch).
+  const sleepTimer = usePlayerStore((s) => s.sleepTimer);
+  const clearSleepTimer = useCallback(() => usePlayerStore.getState().setSleepTimer(null), []);
+  useSleepDue(
+    sleepTimer,
+    useCallback(() => {
+      clearSleepTimer();
+      // Also when already paused: a paused load would otherwise start playing once it is ready.
+      setSleptOut(true);
+      engine.pause();
+      notify({ text: t('playerEnd.sleepPaused') });
+    }, [clearSleepTimer, engine, notify])
+  );
+
+  // Embedded mpv: the page's choices applied to mpv.
+  const delaySentAt = useRef(0);
+  useEffect(() => {
+    if (!isMpv) return;
+    delaySentAt.current = Date.now();
+    sendMpv({ action: 'set_sub_delay', seconds: subtitleDelayMs / 1000 });
   }, [isMpv, subtitleDelayMs]);
+  // A delay mpv changed by itself (sub-step) becomes the page's. shortcut: an echo of the page's
+  // own value is told apart by arriving within half a second of sending; upgrade to a request id if that ever misfires.
+  useEffect(() => {
+    if (!mpvMedia) return;
+    const onDelay = () => {
+      const ms = Math.max(-SUBTITLE_DELAY_LIMIT_MS, Math.min(SUBTITLE_DELAY_LIMIT_MS, Math.round(mpvMedia.subtitleDelay * 1000)));
+      const player = usePlayerStore.getState();
+      if (Date.now() - delaySentAt.current < 500 || ms === player.subtitleDelayMs) return;
+      player.setSubtitleDelayMs(ms);
+      notify({ text: t('playerInput.subtitleDelay', { seconds: signedSeconds(ms) }) });
+    };
+    mpvMedia.addEventListener('subdelaychange', onDelay);
+    return () => mpvMedia.removeEventListener('subdelaychange', onDelay);
+  }, [mpvMedia, notify]);
   useEffect(() => {
     // The web player's default text size is 20 px.
     if (isMpv) sendMpv({ action: 'set_sub_scale', value: subtitleFontSize / 20 });
   }, [isMpv, subtitleFontSize]);
   useEffect(() => {
-    if (isMpv) sendMpv({ action: 'set_audio_preset', preset: audioMode === 'boost' ? 'dialogue' : 'none' });
-  }, [isMpv, audioMode]);
+    if (isMpv) sendMpv({ action: 'set_sub_color', color: subtitleColor });
+  }, [isMpv, subtitleColor]);
+  useEffect(() => {
+    if (!isMpv) return;
+    sendMpv({ action: 'set_sub_back_color', color: subtitleBackgroundColor, opacity: subtitleBackgroundOpacity / 100 });
+    sendMpv({ action: 'set_sub_border_style', boxed: subtitleBackgroundOn });
+  }, [isMpv, subtitleBackgroundOn, subtitleBackgroundColor, subtitleBackgroundOpacity]);
+  useEffect(() => {
+    if (isMpv) sendMpv({ action: 'set_sub_font', name: subtitleFont || null });
+  }, [isMpv, subtitleFont]);
   useEffect(() => {
     if (isMpv) sendMpv({ action: 'set_fit', fit: screenFit });
   }, [isMpv, screenFit]);
@@ -806,18 +1276,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // in embedded mpv, to use the web player; a stalled stream otherwise just spins forever.
   const [stuck, setStuck] = useState(false);
   const stallOffered = useRef<string | null>(null);
+  /** The stall watchdog ended the episode itself (the element never reported `ended`). */
+  const endedHere = useRef(false);
   const loadId = `${episodeNumber}:${loadKey}`;
   const wantsPlay = engine.wantsPlay;
+  const pauseEngine = engine.pause;
   const enginePhase = engine.phase;
   const holdingNow = useRef(false);
   holdingNow.current = engine.rebuffering;
   useEffect(() => {
     setStuck(false);
-    if (openExternally || enginePhase === 'error' || stallOffered.current === loadId) return;
+    // Runs after the offer is spent too: the synthetic end below still has to fire.
+    if (openExternally || enginePhase === 'error') return;
     let watch: StallWatch | null = null;
     const timer = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || stallOffered.current === loadId) return;
+      if (!video) return;
+      const web = video instanceof HTMLMediaElement;
       const next = watchStall(watch, {
         now: Date.now(),
         time: video.currentTime,
@@ -825,13 +1300,48 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         wantsPlay: wantsPlay(),
         paused: video.paused,
         rebuffering: holdingNow.current,
+        duration: video.duration,
+        mayMissEnd: web,
       });
       watch = next.watch;
+      // The web player stopped at the end without `ended` (seeked into the last segment): send it,
+      // once, so progress, autoplay and the end card all see a normal end. The engine's pause
+      // drops the wish to play (and a rebuffer hold), so the next ticks do not end it again.
+      if (next.ended && web) {
+        watch = null;
+        endedHere.current = true;
+        pauseEngine();
+        video.dispatchEvent(new Event('ended'));
+        return;
+      }
       // Keeps watching: a stall that clears itself must not use up the offer for a later one.
-      if (next.stuck) setStuck(true);
-    }, 1000);
+      if (next.stuck && stallOffered.current !== loadId) setStuck(true);
+    }, 500);
     return () => window.clearInterval(timer);
-  }, [loadId, enginePhase, openExternally, wantsPlay]);
+  }, [loadId, enginePhase, openExternally, wantsPlay, pauseEngine]);
+  // After a synthetic end the element is not `ended` and sits a hair before the end, so Play
+  // would resume the frozen frame: it starts the episode over, as after a real end.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const onPlay = () => {
+      if (!endedHere.current) return;
+      endedHere.current = false;
+      // A loop that already sought back (its `seeking` may come after `play`) stays where it went.
+      if (video.currentTime >= video.duration - END_SLACK_S) video.currentTime = 0;
+    };
+    const clear = () => {
+      endedHere.current = false;
+    };
+    video.addEventListener('play', onPlay);
+    video.addEventListener('seeking', clear);
+    video.addEventListener('loadstart', clear);
+    return () => {
+      video.removeEventListener('play', onPlay);
+      video.removeEventListener('seeking', clear);
+      video.removeEventListener('loadstart', clear);
+    };
+  }, []);
   // Only the user's answer to the bar spends this load's offer.
   const spendStallOffer = () => {
     stallOffered.current = loadId;
@@ -873,13 +1383,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     >
       {isMpv ? (
         // mpv draws under the page here; this region stays see-through.
-        <div ref={regionRef} aria-hidden="true" className="absolute inset-0" onClick={hostOnly(engine.togglePlay)} />
+        <div ref={regionRef} aria-hidden="true" className="absolute inset-0" {...pictureProps} />
       ) : (
         <video
           ref={videoRef}
           crossOrigin="anonymous"
           playsInline
-          onClick={hostOnly(engine.togglePlay)}
+          {...pictureProps}
+          style={extras.videoStyle}
           className={`anilili-video h-full w-full bg-black ${objectFitClass(screenFit)} ${
             chrome.visible ? 'anilili-chrome-visible' : ''
           }`}
@@ -914,17 +1425,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       <style>{`
-        .anilili-video::cue {
-          font-size: ${subtitleFontSize}px !important;
-          color: ${subtitleColor} !important;
-          background-color: ${subtitleBackground} !important;
-          font-family: inherit !important;
-          text-shadow: 0 0 4px #000, 0 0 8px #000 !important;
-        }
+        ${cueRule({ fontSize: subtitleFontSize, color: subtitleColor, background: subtitleBackground, fontFamily: fontFamilyCss(subtitleFont) })}
         /* Subtitles are laid out against the bottom of the cue area, so shortening it raises
            them: by the chosen height, and at least above the control bar while it shows. */
         .anilili-video::-webkit-media-text-track-container {
           height: calc(100% - ${subtitleRaise}%) !important;
+          /* Undoes the picture's zoom, move and shape, so the cues keep their size and place. */
+          transform-origin: 0 0;
+          transform: ${extras.cueStyle};
         }
         .anilili-video.anilili-chrome-visible::-webkit-media-text-track-container {
           height: calc(100% - max(${subtitleRaise}%, 80px)) !important;
@@ -1005,7 +1513,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {skip.active && !failed && !miniPlayer.mini && !guest && (
-        <div className="absolute bottom-28 right-6 z-20 flex items-center gap-1">
+        <div className={`absolute right-6 z-20 flex items-center gap-1 ${endCard.shown ? 'bottom-[17.5rem]' : 'bottom-28'}`}>
           <button
             type="button"
             onClick={skip.skipActive}
@@ -1015,7 +1523,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 ? t('videoPlayer.skipNowWithKey')
                 : skip.active.kind === 'intro'
                   ? t('videoPlayer.skipIntroWithKey')
-                  : t('videoPlayer.skipEndingWithKey')
+                  : skip.active.kind === 'outro'
+                    ? t('videoPlayer.skipEndingWithKey')
+                    : t('playerEnd.skipRecapWithKey')
             }
             className="relative isolate h-10 overflow-hidden rounded-md border border-white/50 bg-black/70 px-4 text-[13px] font-semibold tabular-nums text-white cursor-pointer transition-colors hover:bg-black/90"
           >
@@ -1030,13 +1540,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             {skip.countdown !== null ? (
               <Meme
                 spot="skipBtn"
-                plain={t(skip.active.kind === 'intro' ? 'videoPlayer.skipIntroIn' : 'videoPlayer.skipEndingIn', {
+                plain={t(SKIP_IN_KEY[skip.active.kind], {
                   seconds: countdownLabel(skip.countdown),
                 })}
                 vars={{ n: countdownLabel(skip.countdown) }}
               />
             ) : (
-              t(skip.active.kind === 'intro' ? 'videoPlayer.skipIntro' : 'videoPlayer.skipEnding')
+              t(SKIP_KEY[skip.active.kind])
             )}
           </button>
           {skip.countdown !== null && (
@@ -1054,7 +1564,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
       <span className="sr-only" aria-live="polite">
         {skip.countdown !== null && skip.active
-          ? t(skip.active.kind === 'intro' ? 'videoPlayer.skippingIntroAnnounce' : 'videoPlayer.skippingEndingAnnounce')
+          ? t(SKIP_ANNOUNCE_KEY[skip.active.kind])
           : ''}
       </span>
       {!skip.active && skip.fallbackShown && !failed && !miniPlayer.mini && !guest && (
@@ -1062,11 +1572,31 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           type="button"
           onClick={skip.skipFallback}
           onMouseDown={(e) => e.preventDefault()}
-          title={t('videoPlayer.fallbackSkipHint')}
-          className="absolute bottom-28 right-6 z-20 h-9 rounded-md border border-white/20 bg-black/70 px-4 text-[13px] font-medium text-white cursor-pointer transition-colors hover:bg-black/90"
+          title={t('playerEnd.fallbackSkipHint', { seconds: fallbackSeconds })}
+          className={`absolute right-6 z-20 h-9 rounded-md border border-white/20 bg-black/70 px-4 text-[13px] font-medium text-white cursor-pointer transition-colors hover:bg-black/90 ${endCard.shown ? 'bottom-[17.5rem]' : 'bottom-28'}`}
         >
-          {t('videoPlayer.fallbackSkip')}
+          {t('playerEnd.fallbackSkip', { seconds: fallbackSeconds })}
         </button>
+      )}
+
+      {endCard.shown && upNext && !failed && (
+        <UpNextCard
+          info={upNext}
+          left={endCard.left}
+          total={upNextSeconds}
+          onPlay={upNext.play}
+          onCancel={endCard.cancel}
+          onWatchCredits={endCard.watchCredits}
+        />
+      )}
+
+      {!guest && !miniPlayer.mini && (
+        <ResumeToast
+          videoRef={videoRef}
+          savedSeconds={start.time}
+          ready={engine.phase === 'ready'}
+          onStartOver={() => seekTo(0)}
+        />
       )}
 
       {pausedLong && !panelOpen && !miniPlayer.mini && (
@@ -1076,8 +1606,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           episodeTitle={episodeTitle}
           meta={metaLine}
           // Read when the pause screen appears, which an `ended` pause leads to.
-          cleared={fun && videoRef.current?.ended === true}
-          continued={fun && videoRef.current?.ended === true && next !== null}
+          cleared={fun && (videoRef.current?.ended === true || endedHere.current)}
+          continued={fun && (videoRef.current?.ended === true || endedHere.current) && next !== null}
+          extras={<PauseExtras anilistId={anilistId} malId={malId} />}
         />
       )}
 
@@ -1096,6 +1627,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ) : (
         <>
           <PlayerTopBar title={animeTitle} meta={metaLine} onBack={onBack} visible={chrome.visible}>
+            <SleepChip timer={sleepTimer} onCancel={clearSleepTimer} />
             <PlayerClock videoRef={videoRef} />
             {!openExternally && (
               <IconButton
@@ -1144,11 +1676,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             duration={media.duration}
             onTogglePlay={hostOnly(engine.togglePlay)}
             onSeek={hostOnly(seekTo)}
+            ranges={seekRanges}
+            chapters={extras.chapters}
+            bookmarkTicks={seekTicks}
             onSeekBy={hostOnly(seekBy)}
             previous={guest ? null : previous}
             next={guest ? null : next}
             locked={guest}
-            volume={media.volume}
+            volume={volumeLevel}
             muted={media.muted}
             onVolumeChange={setVolume}
             onToggleMute={toggleMute}
@@ -1166,6 +1701,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </>
       )}
 
+      {extras.statsOpen && !miniPlayer.mini && (
+        <StatsOverlay
+          engine={engineKind}
+          videoRef={videoRef}
+          server={providerName}
+          levelBitrate={engine.levels.find((level) => level.id === engine.activeLevel)?.bitrate}
+          onClose={extras.toggleStats}
+        />
+      )}
+      {!miniPlayer.mini && <ScreenshotToast savedAt={extras.savedAt} onOpenFolder={extras.openShotFolder} onDismiss={extras.dismissSaved} />}
+
+      {progressLine && !chrome.visible && !miniPlayer.mini && !failed && !loading && <PlayerProgressLine videoRef={videoRef} />}
+
+      {menu && (
+        <EpisodeActionsMenu
+          at={menu.at}
+          actions={menuActions}
+          label={t('playerInput.menuLabel')}
+          onClose={closeMenu}
+          returnFocusTo={menu.returnTo}
+          container={container}
+        />
+      )}
+
       <SubtitleSettingsModal
         isOpen={subtitleSettingsOpen}
         onClose={() => setSubtitleSettingsOpen(false)}
@@ -1177,11 +1736,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onSelectSecondary={setSecondaryId}
         audioTracks={engine.audioTracks}
         selectedAudioTrackId={engine.audioTrack}
-        onSelectAudioTrack={engine.selectAudioTrack}
+        onSelectAudioTrack={(id) => {
+          engine.selectAudioTrack(id);
+          showChoices.rememberAudio(id);
+        }}
         category={category}
         onToggleCategory={hostOnly(onToggleCategory)}
         container={container}
         engine={engineKind}
+        tools={
+          <SubtitleTools
+            onPickFile={pickSubtitleFile}
+            onPreviousLine={() => lineBy(-1)}
+            onNextLine={() => lineBy(1)}
+            onSync={syncSubtitles}
+            onForget={() => {
+              showChoices.forget();
+              notify({ text: t('playerTracks.forgot') });
+            }}
+            hasSaved={showChoices.hasSaved}
+          />
+        }
       />
 
       <WatchPartyDialog
@@ -1201,16 +1776,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onClose={() => setSettingsOpen(false)}
         container={container}
         engine={engineKind}
+        anilistId={anilistId}
+        sleepLocked={guest}
         rate={media.rate}
         onRateChange={hostOnly(setRate)}
         qualityOptions={qualityOptions}
         quality={String(engine.selectedLevel)}
         onQualityChange={(value) => engine.selectLevel(Number(value))}
-        audioMode={audioMode}
-        onAudioModeChange={(mode) => {
-          setAudioMode(mode);
-          notify({ text: mode === 'boost' ? t('videoPlayer.dialogueBoostOn') : t('videoPlayer.dialogueBoostOff') });
+        soundMode={extras.soundMode}
+        onSoundModeChange={(mode) => {
+          extras.setSoundMode(mode);
+          notify({ text: t('playerPicture.soundChanged', { mode: t(`playerPicture.sound${mode[0].toUpperCase()}${mode.slice(1)}` as TKey) }) });
         }}
+        extras={{ ...extras, onSeekChapter: hostOnly(seekTo) }}
+        loopEpisode={loopEpisode}
+        onLoopEpisodeChange={hostOnly(toggleLoopEpisode)}
+        extraSections={
+          <BookmarksSection
+            bookmarks={bookmarkStore.bookmarks}
+            onAdd={hostOnly(addBookmark)}
+            onJump={hostOnly(seekTo)}
+            onDelete={hostOnly((id: number) => bookmarkStore.remove.mutate(id))}
+          />
+        }
       />
     </div>
   );

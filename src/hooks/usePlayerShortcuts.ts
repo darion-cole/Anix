@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { hasOpenModal } from '../components/ui/Modal';
 import { useUIStore } from '../stores/uiStore';
 import { HOLD_MS } from '../components/player/playerLogic';
+import { digitFraction } from '../lib/playerKeys';
 
 export interface PlayerShortcutActions {
   togglePlay: () => void;
@@ -18,6 +19,32 @@ export interface PlayerShortcutActions {
   /** Holding Space: play fast until it is let go. */
   holdStart: () => void;
   holdEnd: () => void;
+  /** `C`: subtitles on or off. */
+  toggleSubtitles: () => void;
+  /** 0-9, Home, End: jump to this fraction (0 to 1) of the episode. */
+  jumpTo: (fraction: number) => void;
+  /** Backspace: back to normal speed. */
+  resetSpeed: () => void;
+  /** `z` / `Shift+Z`: subtitles 0.1 s earlier (-1) or later (1). */
+  subtitleDelayBy: (direction: 1 | -1) => void;
+  /** `Shift+G` / `Shift+F`: bigger (1) or smaller (-1) subtitles. */
+  subtitleSizeBy: (direction: 1 | -1) => void;
+  /** `R` / `T`: subtitles up (1) or down (-1). */
+  subtitleHeightBy: (direction: 1 | -1) => void;
+  /** `.` / `,`: the next / previous frame, while paused. */
+  frameStep: (direction: 1 | -1) => void;
+  /** `Shift+S`: a screenshot. */
+  screenshot: () => void;
+  /** `Shift+I`: the stats overlay. */
+  toggleStats: () => void;
+  /** `;` / `'`: the previous (-1) or next (1) subtitle line. */
+  subtitleLineBy: (direction: 1 | -1) => void;
+  /** `Y`: the line showing (or the last one) starts now; `Shift+Y`: the next line does. */
+  syncSubtitles: (which: 'this' | 'next') => void;
+  /** `B`: a bookmark at this time. */
+  addBookmark: () => void;
+  /** `A`: set loop start, set loop end, clear. */
+  cycleAbLoop: () => void;
   /** Enter / Esc while the skip countdown runs; true when there was one. */
   confirmSkip: () => boolean;
   cancelSkip: () => boolean;
@@ -49,13 +76,15 @@ function anyDialogOpen(): boolean {
     ui.authDialogOpen ||
     ui.updateDialogOpen ||
     ui.bulkDownloadDialogOpen ||
-    document.querySelector('[aria-modal="true"]') !== null
+    document.querySelector('[aria-modal="true"]') !== null ||
+    // The right-click menu handles its own keys; nothing acts on playback behind it.
+    document.querySelector('[role="menu"]') !== null
   );
 }
 
 /**
  * Keyboard shortcuts of the player. They stand down while a modifier other than Shift is
- * held, while focus is in a text field and while any dialog or drawer is open.
+ * held, while focus is in a text field and while any dialog, drawer or menu is open.
  * `HotkeyCheatSheet` lists exactly the keys handled here.
  */
 export function usePlayerShortcuts(actions: PlayerShortcutActions) {
@@ -101,20 +130,68 @@ export function usePlayerShortcuts(actions: PlayerShortcutActions) {
           handled = !isActivatable(e.target) && a.confirmSkip();
           break;
         case 'f':
-          if (e.shiftKey) handled = false;
+          if (e.shiftKey) a.subtitleSizeBy(-1);
           else if (!e.repeat) a.toggleFullscreen();
+          break;
+        case 'g':
+          if (e.shiftKey) a.subtitleSizeBy(1);
+          else handled = false;
+          break;
+        case 'c':
+          if (e.shiftKey) handled = false;
+          else if (!e.repeat) a.toggleSubtitles();
+          break;
+        case 'a':
+          if (e.shiftKey) handled = false;
+          else if (!e.repeat) a.cycleAbLoop();
+          break;
+        case 'z':
+          a.subtitleDelayBy(e.shiftKey ? 1 : -1);
+          break;
+        case 'y':
+          if (!e.repeat) a.syncSubtitles(e.shiftKey ? 'next' : 'this');
+          break;
+        case ';':
+        case "'":
+          // No Shift check: on German, Spanish and other layouts these characters need Shift.
+          a.subtitleLineBy(key === ';' ? -1 : 1);
+          break;
+        case 'b':
+          if (e.shiftKey) handled = false;
+          else if (!e.repeat) a.addBookmark();
+          break;
+        case 'r':
+        case 't':
+          if (e.shiftKey) handled = false;
+          else a.subtitleHeightBy(key === 'r' ? 1 : -1);
+          break;
+        case 'Backspace':
+          if (!e.repeat) a.resetSpeed();
+          break;
+        case 'Home':
+          if (!e.repeat) a.jumpTo(0);
+          break;
+        case 'End':
+          if (!e.repeat) a.jumpTo(1);
           break;
         case 'm':
           if (e.shiftKey) handled = false;
           else if (!e.repeat) a.toggleMute();
           break;
         case 's':
-          if (e.shiftKey) handled = false;
-          else if (!e.repeat) a.skipSegment();
+          if (e.repeat) break;
+          if (e.shiftKey) a.screenshot();
+          else a.skipSegment();
           break;
         case 'i':
+          if (e.repeat) break;
+          if (e.shiftKey) a.toggleStats();
+          else a.toggleMiniPlayer();
+          break;
+        case '.':
+        case ',':
           if (e.shiftKey) handled = false;
-          else if (!e.repeat) a.toggleMiniPlayer();
+          else a.frameStep(key === '.' ? 1 : -1);
           break;
         case 'j':
           a.seekBy(-10);
@@ -147,8 +224,11 @@ export function usePlayerShortcuts(actions: PlayerShortcutActions) {
           if (a.cancelSkip()) break;
           handled = false;
           break;
-        default:
-          handled = false;
+        default: {
+          const fraction = digitFraction(key);
+          if (fraction === null || e.shiftKey || e.repeat) handled = false;
+          else a.jumpTo(fraction);
+        }
       }
 
       if (handled) e.preventDefault();

@@ -351,3 +351,180 @@ fn the_video_track_is_a_resolution_and_none_means_auto() {
     assert!(plan(&Action::SetVideoTrack { id: Some(0) }, BASE).is_err());
     assert_eq!(plan(&Action::SetVideoTrack { id: None }, BASE).unwrap(), vec![Op::Set("vid", "auto".into())], "never 'no'");
 }
+
+#[test]
+fn subtitle_style_maps_to_fixed_properties_and_refuses_bad_values() {
+    let one = |a: Action| plan(&a, BASE);
+    assert_eq!(one(Action::SetSubColor { color: "#FACC15".into() }).unwrap(), vec![Op::Set("sub-color", "#FACC15".into())]);
+    assert_eq!(
+        one(Action::SetSubBackColor { color: "#000000".into(), opacity: 0.5 }).unwrap(),
+        vec![Op::Set("sub-back-color", "#80000000".into())]
+    );
+    assert_eq!(one(Action::SetSubBackColor { color: "#102030".into(), opacity: 9.0 }).unwrap(), vec![Op::Set("sub-back-color", "#FF102030".into())]);
+    assert_eq!(one(Action::SetSubBorderStyle { boxed: true }).unwrap(), vec![Op::Set("sub-border-style", "background-box".into())]);
+    assert_eq!(one(Action::SetSubBorderStyle { boxed: false }).unwrap(), vec![Op::Set("sub-border-style", "outline-and-shadow".into())]);
+    assert_eq!(one(Action::SetSubFont { name: Some("Noto Sans JP".into()) }).unwrap(), vec![Op::Set("sub-font", "Noto Sans JP".into())]);
+    assert_eq!(one(Action::SetSubFont { name: None }).unwrap(), vec![Op::Set("sub-font", "sans-serif".into())]);
+    // Refused: not #RRGGBB, an extra mpv option smuggled in, control characters, empty or huge names, NaN.
+    for bad in ["red", "#fff", "#GGGGGG", "#ffffff,sub-file=x", "ffffff", "#ffffff\n"] {
+        assert!(one(Action::SetSubColor { color: bad.into() }).is_err(), "{bad:?}");
+        assert!(one(Action::SetSubBackColor { color: bad.into(), opacity: 1.0 }).is_err(), "{bad:?}");
+    }
+    for bad in ["", "a\nb", "a\u{0}b", &"x".repeat(101)] {
+        assert!(one(Action::SetSubFont { name: Some(bad.into()) }).is_err());
+    }
+    assert!(one(Action::SetSubBackColor { color: "#000000".into(), opacity: f64::NAN }).is_err());
+    assert!(serde_json::from_str::<Action>(r##"{"action":"set_sub_color","color":"#ffffff"}"##).is_ok());
+}
+
+// ---- player extras: audio delay, frame step, zoom/pan/aspect, picture, screenshot ----
+
+#[test]
+fn audio_delay_is_checked_and_limited_to_five_seconds() {
+    use anix_lib::embedded_mpv::Action;
+    assert_eq!(plan(&Action::SetAudioDelay { seconds: 0.25 }, BASE).unwrap(), vec![Op::Set("audio-delay", "0.250".into())]);
+    assert_eq!(plan(&Action::SetAudioDelay { seconds: 99.0 }, BASE).unwrap(), vec![Op::Set("audio-delay", "5.000".into())]);
+    assert_eq!(plan(&Action::SetAudioDelay { seconds: -99.0 }, BASE).unwrap(), vec![Op::Set("audio-delay", "-5.000".into())]);
+    assert!(plan(&Action::SetAudioDelay { seconds: f64::NAN }, BASE).is_err());
+}
+
+#[test]
+fn frame_steps_are_fixed_commands() {
+    use anix_lib::embedded_mpv::Action;
+    assert_eq!(plan(&Action::FrameStep, BASE).unwrap(), vec![Op::Command(vec!["frame-step".into()])]);
+    assert_eq!(plan(&Action::FrameBackStep, BASE).unwrap(), vec![Op::Command(vec!["frame-back-step".into()])]);
+    assert_eq!(action(r#"{"action":"frame_step"}"#), Action::FrameStep);
+}
+
+#[test]
+fn zoom_is_a_factor_turned_into_mpvs_log2_scale() {
+    use anix_lib::embedded_mpv::Action;
+    assert_eq!(plan(&Action::SetZoom { factor: 1.0 }, BASE).unwrap(), vec![Op::Set("video-zoom", "0.0000".into())]);
+    assert_eq!(plan(&Action::SetZoom { factor: 2.0 }, BASE).unwrap(), vec![Op::Set("video-zoom", "1.0000".into())]);
+    // Out of range values are clamped to 0.5 to 4.
+    assert_eq!(plan(&Action::SetZoom { factor: 100.0 }, BASE).unwrap(), vec![Op::Set("video-zoom", "2.0000".into())]);
+    assert_eq!(plan(&Action::SetZoom { factor: 0.0 }, BASE).unwrap(), vec![Op::Set("video-zoom", "-1.0000".into())]);
+    assert!(plan(&Action::SetZoom { factor: f64::INFINITY }, BASE).is_err());
+}
+
+#[test]
+fn pan_is_limited_to_the_video_size() {
+    use anix_lib::embedded_mpv::Action;
+    let ops = plan(&Action::SetPan { x: 0.25, y: -9.0 }, BASE).unwrap();
+    assert_eq!(ops, vec![Op::Set("video-pan-x", "0.2500".into()), Op::Set("video-pan-y", "-1.0000".into())]);
+    assert!(plan(&Action::SetPan { x: f64::NAN, y: 0.0 }, BASE).is_err());
+}
+
+#[test]
+fn aspect_override_takes_only_fixed_values() {
+    use anix_lib::embedded_mpv::Action;
+    let aspect = |name: &str| plan(&action(&format!(r#"{{"action":"set_aspect","aspect":"{}"}}"#, name)), BASE).unwrap();
+    assert_eq!(aspect("original"), vec![Op::Set("video-aspect-override", "-1".into())]);
+    assert_eq!(aspect("16_9"), vec![Op::Set("video-aspect-override", "16:9".into())]);
+    assert_eq!(aspect("4_3"), vec![Op::Set("video-aspect-override", "4:3".into())]);
+    assert_eq!(aspect("21_9"), vec![Op::Set("video-aspect-override", "21:9".into())]);
+    assert!(serde_json::from_str::<Action>(r#"{"action":"set_aspect","aspect":"2.35:1"}"#).is_err());
+}
+
+#[test]
+fn picture_adjustments_are_whole_numbers_from_minus_100_to_100() {
+    use anix_lib::embedded_mpv::Action;
+    let ops = plan(&Action::SetPicture { brightness: 10.4, contrast: -500.0, saturation: 500.0, gamma: 0.0 }, BASE).unwrap();
+    assert_eq!(
+        ops,
+        vec![
+            Op::Set("brightness", "10".into()),
+            Op::Set("contrast", "-100".into()),
+            Op::Set("saturation", "100".into()),
+            Op::Set("gamma", "0".into()),
+        ]
+    );
+    assert!(plan(&Action::SetPicture { brightness: f64::NAN, contrast: 0.0, saturation: 0.0, gamma: 0.0 }, BASE).is_err());
+}
+
+#[test]
+fn screenshot_carries_only_a_mode_and_a_name_hint() {
+    use anix_lib::embedded_mpv::Action;
+    let shot = Action::Screenshot { subtitles: true, name: "Frieren - Episode 3".into(), position: 754.2 };
+    assert_eq!(
+        plan(&shot, BASE).unwrap(),
+        vec![Op::Screenshot { subtitles: true, name: "Frieren - Episode 3".into(), position: 754.2 }]
+    );
+    // A path is not a field of the action: an unknown field is ignored, never used.
+    let sneaky = action(r#"{"action":"screenshot","subtitles":false,"name":"x","position":1,"path":"/etc/passwd"}"#);
+    assert_eq!(plan(&sneaky, BASE).unwrap(), vec![Op::Screenshot { subtitles: false, name: "x".into(), position: 1.0 }]);
+    let bad = Action::Screenshot { subtitles: true, name: "x".into(), position: f64::NAN };
+    assert!(plan(&bad, BASE).is_err());
+}
+
+#[test]
+fn stats_read_a_fixed_list_of_properties() {
+    use anix_lib::embedded_mpv::inspect::{stats_from, STATS_PROPERTIES};
+    let asked = std::cell::RefCell::new(Vec::new());
+    let stats = stats_from(|name| {
+        asked.borrow_mut().push(name.to_string());
+        match name {
+            "video-params/w" => Some("1920".into()),
+            "video-params/h" => Some("1080".into()),
+            "video-codec" => Some("h264".into()),
+            "frame-drop-count" => Some("3".into()),
+            "hwdec-current" => Some("no".into()),
+            "container-fps" => Some("23.976".into()),
+            "video-bitrate" => Some("2500000".into()),
+            "demuxer-cache-duration" => Some("12.5".into()),
+            "decoder-frame-drop-count" => Some("1".into()),
+            _ => None,
+        }
+    });
+    assert_eq!(stats.width, Some(1920));
+    assert_eq!(stats.height, Some(1080));
+    assert_eq!(stats.video_codec.as_deref(), Some("h264"));
+    assert_eq!(stats.fps, Some(23.976));
+    assert_eq!(stats.video_bitrate, Some(2_500_000.0));
+    assert_eq!(stats.cache_seconds, Some(12.5));
+    assert_eq!(stats.dropped_frames, Some(4));
+    assert_eq!(stats.hwdec.as_deref(), Some("no"));
+    assert_eq!(stats.audio_codec, None);
+    assert!(asked.borrow().iter().all(|n| STATS_PROPERTIES.contains(&n.as_str())));
+}
+
+#[test]
+fn chapters_are_read_from_the_chapter_list_only() {
+    use anix_lib::embedded_mpv::inspect::chapters_from;
+    let values = |name: &str| match name {
+        "chapter-list/count" => Some("3".to_string()),
+        "chapter-list/0/title" => Some("Intro".to_string()),
+        "chapter-list/0/time" => Some("0.000000".to_string()),
+        "chapter-list/1/title" => Some(String::new()),
+        "chapter-list/1/time" => Some("90.5".to_string()),
+        "chapter-list/2/time" => Some("nan".to_string()),
+        _ => None,
+    };
+    let chapters = chapters_from(values);
+    // A chapter without a usable time is dropped; an empty title stays empty.
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0].title, "Intro");
+    assert_eq!(chapters[1].time, 90.5);
+    // No count means no chapters, and a huge count is capped.
+    assert!(chapters_from(|_| None).is_empty());
+    let many = chapters_from(|n| if n == "chapter-list/count" { Some("100000".into()) } else if n.ends_with("/time") { Some("1".into()) } else { Some("c".into()) });
+    assert_eq!(many.len(), 200);
+}
+
+#[test]
+fn subtitle_line_jumps_take_only_one_step_either_way() {
+    let seek = |direction| plan(&action(&format!(r#"{{"action":"sub_seek","direction":{direction}}}"#)), BASE);
+    assert_eq!(seek(1).unwrap(), vec![Op::Command(vec!["sub-seek".into(), "1".into()])]);
+    assert_eq!(seek(-1).unwrap(), vec![Op::Command(vec!["sub-seek".into(), "-1".into()])]);
+    let step = |direction| plan(&action(&format!(r#"{{"action":"sub_step","direction":{direction}}}"#)), BASE);
+    assert_eq!(step(1).unwrap(), vec![Op::Command(vec!["sub-step".into(), "1".into()])]);
+    assert_eq!(step(-1).unwrap(), vec![Op::Command(vec!["sub-step".into(), "-1".into()])]);
+    // Sub-step 0 is the line on screen (or the last one) starting now; a seek of 0 goes nowhere.
+    assert_eq!(step(0).unwrap(), vec![Op::Command(vec!["sub-step".into(), "0".into()])]);
+    assert!(seek(0).is_err(), "sub-seek 0 must be refused");
+    // A big number would skip lines the viewer never saw.
+    for direction in [2, -2, 100, i64::MAX, i64::MIN] {
+        assert!(seek(direction).is_err(), "sub-seek {direction} must be refused");
+        assert!(step(direction).is_err(), "sub-step {direction} must be refused");
+    }
+}

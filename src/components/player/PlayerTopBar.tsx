@@ -42,7 +42,7 @@ export const PlayerTopBar: React.FC<PlayerTopBarProps> = ({
         </IconButton>
         <div className="min-w-0 flex-1 [text-shadow:0_1px_2px_rgb(0_0_0/0.6)]">
           <h1 className="truncate text-sm font-semibold text-white">{title}</h1>
-          {meta && <p className="truncate text-xs text-white/80">{meta}</p>}
+          {meta && <p dir="auto" className="truncate text-xs text-white/80">{meta}</p>}
         </div>
         {children && <div className="flex flex-shrink-0 items-center gap-1">{children}</div>}
       </div>
@@ -65,8 +65,9 @@ export const PlayerClock: React.FC<{ videoRef: RefObject<HTMLVideoElement> }> = 
     <p className="mr-2 hidden whitespace-nowrap text-xs tabular-nums text-white/80 [text-shadow:0_1px_2px_rgb(0_0_0/0.6)] min-[720px]:block">
       <span>{formatTime(now, format)}</span>
       {end !== null && (
-        <span className="meme-clock ml-2 text-white/60">
-          <Meme spot="clock" plain={t('playerTopBar.endsAt', { time: formatTime(end, format) })} />
+        <span dir="auto" className="meme-clock ml-2 inline-block text-white/60">
+          {/* The time is isolated left to right: after Arabic text "6:17 pm" would split into "pm 6:17". */}
+          <Meme spot="clock" plain={t('playerTopBar.endsAt', { time: `\u2066${formatTime(end, format)}\u2069` })} />
         </span>
       )}
     </p>
@@ -82,10 +83,12 @@ interface PauseDetailsProps {
   cleared?: boolean;
   /** Meme mode Medium and up, with an episode after this one: the "To be continued" arrow (High: JoJo's plate). */
   continued?: boolean;
+  /** Characters and songs under the details; see `PauseExtras`. */
+  extras?: React.ReactNode;
 }
 
 /** The pause screen: after a long pause, the title large on a scrim down the left of the picture. */
-export const PauseDetails: React.FC<PauseDetailsProps> = ({ title, episode, episodeTitle, meta, cleared, continued }) => {
+export const PauseDetails: React.FC<PauseDetailsProps> = ({ title, episode, episodeTitle, meta, cleared, continued, extras }) => {
   const medium = useMemeLevel() === 'medium';
   const high = useHighModule();
   return (
@@ -118,6 +121,7 @@ export const PauseDetails: React.FC<PauseDetailsProps> = ({ title, episode, epis
           {episodeTitle && episodeTitle.trim().toLowerCase() !== `episode ${episode}` ? ` · ${episodeTitle}` : ''}
         </p>
         {meta && <p dir="auto" className="text-xs text-white/70">{meta}</p>}
+        {extras}
         {continued && medium && (
           <p dir="auto" className="fun-continued mt-4 self-start">
             {t('fun.toBeContinued')}

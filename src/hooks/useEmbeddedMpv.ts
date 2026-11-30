@@ -4,6 +4,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { MpvMedia } from '../components/player/mpvMedia';
 import type { Anime4kPreset } from '../lib/anime4k';
+import type { AspectChoice } from '../lib/pictureAdjust';
+import type { Chapter } from '../lib/timelineRanges';
 import { buildProxyUrl } from '../lib/streamProxy';
 import type { StreamItem, SubtitleItem } from '../types';
 import { preferredAudioTrack } from '../components/player/playerLogic';
@@ -12,6 +14,10 @@ import { defaultSubtitleIndex, SUBTITLES_OFF } from './useSubtitleTracks';
 import type { SubtitleOption } from './useSubtitleTracks';
 import { t } from '../i18n';
 import { pickHeight } from '../lib/resolution';
+import { latchStart } from '../lib/startLatch';
+import type { StartLatch } from '../lib/startLatch';
+import { normalizeLanguage } from '../lib/languages';
+import { avoidSignsSongs } from '../lib/signsSongs';
 import { addedTrackId, duplicatesFileTrack, fileSubtitleTracks, providerIndex, subtitleAtLoad, subtitleCorrection } from '../lib/mpvSubtitles';
 
 /** The hidden hardware decoding self-test's stored result. */
@@ -83,7 +89,21 @@ export type MpvAction =
   | { action: 'set_sub_track'; id: number | null }
   | { action: 'set_secondary_sub_track'; id: number | null }
   | { action: 'set_sub_delay'; seconds: number }
+  | { action: 'sub_seek'; direction: 1 | -1 }
+  | { action: 'sub_step'; direction: 1 | 0 | -1 }
   | { action: 'set_sub_scale'; value: number }
+  | { action: 'set_audio_delay'; seconds: number }
+  | { action: 'frame_step' }
+  | { action: 'frame_back_step' }
+  | { action: 'set_zoom'; factor: number }
+  | { action: 'set_pan'; x: number; y: number }
+  | { action: 'set_aspect'; aspect: AspectChoice }
+  | { action: 'set_picture'; brightness: number; contrast: number; saturation: number; gamma: number }
+  | { action: 'screenshot'; subtitles: boolean; name: string; position: number }
+  | { action: 'set_sub_color'; color: string }
+  | { action: 'set_sub_back_color'; color: string; opacity: number }
+  | { action: 'set_sub_border_style'; boxed: boolean }
+  | { action: 'set_sub_font'; name: string | null }
   | { action: 'set_sub_pos'; value: number }
   | { action: 'set_secondary_sub_pos'; value: number }
   | { action: 'set_audio_preset'; preset: 'none' | 'dialogue' | 'night' }
@@ -110,6 +130,25 @@ export function mpvAction(action: MpvAction): Promise<void> {
 export function sendMpv(action: MpvAction): void {
   mpvAction(action).catch((e) => console.warn('embedded mpv:', action.action, e));
 }
+
+/** `embedded_mpv_stats`: a fixed list of facts about the playing video. */
+export interface MpvStats {
+  width: number | null;
+  height: number | null;
+  video_codec: string | null;
+  fps: number | null;
+  video_bitrate: number | null;
+  audio_codec: string | null;
+  audio_bitrate: number | null;
+  cache_seconds: number | null;
+  dropped_frames: number | null;
+  hwdec: string | null;
+}
+
+export const fetchMpvStats = () => invoke<MpvStats>('embedded_mpv_stats');
+
+/** The chapters of the open file; empty for most streams. */
+export const fetchMpvChapters = () => invoke<Chapter[]>('embedded_mpv_chapters');
 
 export interface MpvTrack {
   id: number | null;
@@ -164,6 +203,11 @@ export interface MpvEngineOptions {
   onFail: (message: string) => void;
 }
 
+type StartValues = Pick<
+  MpvEngineOptions,
+  'startAt' | 'startVerified' | 'autoplay' | 'preferredAudioLanguages' | 'wantedHeight' | 'subtitleLanguages' | 'startSubtitlesOff'
+>;
+
 export interface MpvEngine extends PlayerEngine {
   subtitleOptions: SubtitleOption[];
   selectedSubtitle: string;
@@ -210,8 +254,17 @@ export function useMpvEngine({
   const pendingSecondary = useRef<string | null>(null);
   /** The resume check waits for the file's duration, which mpv reports after it loaded. */
   const resumeCheck = useRef(false);
-  // Read once, when loading first begins (as the web engine does).
-  const startRef = useRef({ startAt, startVerified, autoplay, preferredAudioLanguages, wantedHeight, subtitleLanguages, startSubtitlesOff });
+  // Read once, when loading first begins (as the web engine does): the saved position is not
+  // known at the first render, so what is read now is replaced until `enabled`.
+  const startLatch = useRef<StartLatch<StartValues> | null>(null);
+  startLatch.current = latchStart(
+    startLatch.current,
+    { startAt, startVerified, autoplay, preferredAudioLanguages, wantedHeight, subtitleLanguages, startSubtitlesOff },
+    enabled
+  );
+  const startRef = { get current() { return startLatch.current!.value; } };
+  /** Play or pause asked for since loading began (null: none); the next stream after a failed one keeps it. */
+  const pausedChoice = useRef<boolean | null>(null);
 
   // The page is see-through while mpv plays under it; playback stops when leaving.
   useEffect(() => {
@@ -254,7 +307,7 @@ export function useMpvEngine({
     const url = buildProxyUrl(proxyBase, stream);
     // The stand-in reopens this stream itself for a replay after the end.
     media.src = url;
-    sendMpv({ action: 'set_pause', paused: !start.autoplay });
+    sendMpv({ action: 'set_pause', paused: pausedChoice.current ?? !start.autoplay });
     mpvAction({ action: 'load', url, start: start.startAt > 0 ? start.startAt : null }).catch(
       (e) => onFailRef.current(String(e))
     );
@@ -393,6 +446,12 @@ export function useMpvEngine({
       if (fix !== undefined) sendMpv({ action: 'set_sub_track', id: fix });
       return;
     }
+    // mpv's own pick may be a Signs & Songs track; a full one of the wanted language is shown instead.
+    const better = avoidSignsSongs(tracks, startRef.current.subtitleLanguages, normalizeLanguage);
+    if (better !== null) {
+      sendMpv({ action: 'set_sub_track', id: better });
+      return;
+    }
     const shown = fileSubtitleTracks(tracks).find((t) => t.selected);
     if (shown) {
       adoptSubtitle.current = false;
@@ -442,14 +501,20 @@ export function useMpvEngine({
 
   const selectAudioTrack = useCallback((id: number) => sendMpv({ action: 'set_audio_track', id }), []);
 
-  const play = useCallback(() => void media?.play(), [media]);
-  const pause = useCallback(() => media?.pause(), [media]);
+  const play = useCallback(() => {
+    pausedChoice.current = false;
+    void media?.play();
+  }, [media]);
+  const pause = useCallback(() => {
+    pausedChoice.current = true;
+    media?.pause();
+  }, [media]);
   const togglePlay = useCallback(() => {
     if (!media) return;
     // After the end, play() opens the stream again from the start.
-    if (media.paused || media.ended) media.play();
-    else media.pause();
-  }, [media]);
+    if (media.paused || media.ended) play();
+    else pause();
+  }, [media, play, pause]);
   const noop = useCallback(() => {}, []);
   // mpv's own pause flag is the user's choice; waiting for its cache does not set it.
   const wantsPlay = useCallback(() => !!media && !media.paused, [media]);

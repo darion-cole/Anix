@@ -3,7 +3,7 @@ use crate::clients::anilist::MediaHint;
 use crate::clients::http::{http_client, no_redirect_client};
 use crate::clients::net_guard::{check_public_url, public_http_client, public_no_redirect_client};
 use crate::error::AppError;
-use crate::providers::resolution::{order_streams, wanted_height, WANTED};
+use crate::providers::resolution::{order_streams, prefer_variant, variant_of, wanted_height, VariantPref, HOLD_UNTIL, VARIANT, WANTED};
 use crate::models::{AnimeQuery, Category, EpisodeItem, ProviderData, SourcesResult, StreamItem};
 use crate::providers::common::{fmt_ep, is_hls_url, with_session_allowance, SESSION_LOOKUP_ALLOWANCE};
 use crate::providers::languages::{plan_tiers, prefer_subtitles, served_language, LanguagePrefs, Languages, Tier};
@@ -652,6 +652,9 @@ pub type LanguageSource = Arc<dyn Fn() -> LanguagePrefs + Send + Sync>;
 /// The Settings value of the preferred streaming resolution, read at every lookup.
 pub type ResolutionSource = Arc<dyn Fn() -> String + Send + Sync>;
 
+/// The Settings value of the soft or hard subtitle preference, read at every lookup.
+pub type VariantSource = Arc<dyn Fn() -> String + Send + Sync>;
+
 /// What to ask a provider for to answer `category`, or `None` when it has no such version. A
 /// site whose only version is a dub serves it as its plain version.
 fn asked_category(provider: &dyn AnimeProvider, category: &Category) -> Option<Category> {
@@ -724,6 +727,8 @@ struct Inner {
     languages: Option<LanguageSource>,
     /// The preferred streaming resolution; none keeps each source's own order.
     resolution: Option<ResolutionSource>,
+    /// The preferred subtitle kind for subs; none keeps each source's own order.
+    variant: Option<VariantSource>,
     /// Where hints come from; the anime catalogue (AniList, then the fallbacks) when unset.
     hint_source: Option<HintSource>,
 }
@@ -884,6 +889,14 @@ impl Inner {
         })
     }
 
+    /// The subtitle kind preferred for `category`: only for subs, a dub has no kind to choose.
+    fn variant_for(&self, category: &Category) -> VariantPref {
+        match (category, &self.variant) {
+            (Category::Sub, Some(source)) => VariantPref::from_setting(&source()),
+            _ => VariantPref::None,
+        }
+    }
+
     async fn try_provider(
         self: Arc<Self>,
         provider: Arc<dyn AnimeProvider>,
@@ -893,6 +906,8 @@ impl Inner {
         category: Category,
         access: SessionUse,
     ) -> Result<SourcesResult, AppError> {
+        // The attempt's own limit (see `race`), less a moment to hand a held stream over.
+        let hold_until = tokio::time::Instant::now() + SOURCES_TIMEOUT - Duration::from_secs(1);
         let name = provider.name();
         let Some(asked) = asked_category(provider.as_ref(), &category) else {
             return Err(AppError::provider(name, "no dub"));
@@ -911,7 +926,9 @@ impl Inner {
         };
 
         let wanted = self.resolution.as_ref().and_then(|source| wanted_height(&source()));
-        let sources = WANTED.scope(wanted, provider.get_sources_with(&episode, asked.clone(), access)).await;
+        let variant = self.variant_for(&category);
+        let lookup = provider.get_sources_with(&episode, asked.clone(), access);
+        let sources = WANTED.scope(wanted, VARIANT.scope(variant, HOLD_UNTIL.scope(hold_until, lookup))).await;
         self.note_outcome(provider.site(), &sources);
         let mut sources = sources?;
         if sources.streams.is_empty() {
@@ -926,6 +943,8 @@ impl Inner {
         // Order before the check: the check puts the first stream that passes ahead of the rest.
         if !provider.orders_by_resolution() {
             order_streams(&mut sources.streams, wanted);
+            let has_tracks = !sources.subtitles.is_empty();
+            prefer_variant(&mut sources.streams, variant, |_| has_tracks);
         }
         if !provider.verifies_streams() {
             sources.streams = verify_streams(sources.streams, provider.allows_private_network())
@@ -988,12 +1007,26 @@ impl Inner {
 
         // Earlier providers in the user's order win over later ones that answer only a moment
         // sooner; `pending` holds the first answer while earlier ones get `ORDER_GRACE`.
+        // A plugin may hold a verified stream back for VARIANT_GRACE while waiting for the
+        // preferred subtitle kind; an earlier provider gets that long too, so the order decides.
+        // With a preferred kind, an answer of that kind within the grace beats an earlier
+        // provider's answer of the other kind; without one, the order decides as before.
+        let variant = self.variant_for(category);
+        let order_grace = match variant {
+            VariantPref::None => ORDER_GRACE,
+            _ => ORDER_GRACE + crate::plugins::provider::VARIANT_GRACE,
+        };
+        let preferred = |sources: &SourcesResult| {
+            variant != VariantPref::None
+                && sources.streams.first().is_some_and(|s| variant_of(s, !sources.subtitles.is_empty()) == variant)
+        };
         let mut running: Vec<usize> = wave.to_vec();
         let mut pending: Option<(usize, SourcesResult)> = None;
         let mut grace_until: Option<tokio::time::Instant> = None;
         loop {
-            if let Some((idx, _)) = &pending {
-                if !running.iter().any(|other| other < idx) {
+            if let Some((idx, held)) = &pending {
+                let waiting_for_kind = variant != VariantPref::None && !preferred(held) && !running.is_empty();
+                if !waiting_for_kind && !running.iter().any(|other| other < idx) {
                     break;
                 }
             }
@@ -1013,10 +1046,18 @@ impl Inner {
             match joined {
                 Ok((idx, Ok(sources))) => {
                     report(base, number, category, lineup[idx].name(), "found");
-                    if pending.as_ref().is_none_or(|(held, _)| idx < *held) {
+                    let better = match &pending {
+                        None => true,
+                        Some((held_idx, held)) => match (preferred(&sources), preferred(held)) {
+                            (true, false) => true,
+                            (false, true) => false,
+                            _ => idx < *held_idx,
+                        },
+                    };
+                    if better {
                         pending = Some((idx, sources));
                     }
-                    grace_until.get_or_insert_with(|| tokio::time::Instant::now() + ORDER_GRACE);
+                    grace_until.get_or_insert_with(|| tokio::time::Instant::now() + order_grace);
                 }
                 Ok((idx, Err((reason, refused)))) => {
                     let provider = &lineup[idx];
@@ -1100,6 +1141,7 @@ impl ProviderManager {
                 resolve_hints,
                 languages,
                 resolution: None,
+                variant: None,
                 hint_source: None,
             }),
         }
@@ -1124,6 +1166,15 @@ impl ProviderManager {
     pub fn with_streaming_resolution_source(mut self, source: ResolutionSource) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.resolution = Some(source);
+        }
+        self
+    }
+
+    /// `Settings › Sources › subtitle kind` ("soft", "hard", anything else is none), read at
+    /// every lookup. It only reorders the streams of the chosen source.
+    pub fn with_variant_preference_source(mut self, source: VariantSource) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.variant = Some(source);
         }
         self
     }

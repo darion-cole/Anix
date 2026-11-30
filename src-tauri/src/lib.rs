@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod backup;
+pub mod bookmarks;
 pub mod cache;
 pub mod catalogue;
 pub mod clients;
@@ -27,6 +28,7 @@ pub mod providers;
 pub mod release_check;
 pub mod release_parser;
 pub mod reminders;
+pub mod screenshots;
 pub mod state;
 pub mod stream_proxy;
 pub mod system;
@@ -232,6 +234,7 @@ pub fn run() {
             // Library & History
             commands::get_watched_episodes,
             commands::get_episode_progress,
+            commands::get_episode_progress_list,
             commands::get_continue_watching,
             commands::get_watch_history,
             commands::update_watch_progress,
@@ -293,6 +296,10 @@ pub fn run() {
             // Player
             commands::launch_external_player,
             commands::read_subtitle_file,
+            commands::pick_subtitle_file,
+            commands::list_bookmarks,
+            commands::add_bookmark,
+            commands::delete_bookmark,
             mpris::mpris_update,
             mpris::mpris_clear,
             commands::external_upscaling::set_external_upscaling,
@@ -331,11 +338,16 @@ pub fn run() {
             commands::restart_after_update,
             commands::get_rollback,
             commands::rollback_update,
+            commands::list_system_fonts,
             // Stream proxy
             stream_proxy::get_stream_proxy_base,
             // Embedded mpv player
             embedded_mpv::embedded_mpv,
             embedded_mpv::embedded_mpv_status,
+            embedded_mpv::embedded_mpv_stats,
+            embedded_mpv::embedded_mpv_chapters,
+            screenshots::save_screenshot,
+            screenshots::open_screenshot_folder,
             embedded_mpv::embedded_mpv_answer,
             system::fast_drawing::fast_drawing_status,
             system::fast_drawing::fast_drawing_set,
