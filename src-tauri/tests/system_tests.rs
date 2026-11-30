@@ -826,3 +826,15 @@ fn font_families_are_parsed_sorted_deduplicated_and_bounded() {
     assert_eq!(parse_fc_families(&many).len(), MAX_FONT_FAMILIES);
     assert!(parse_fc_families(&"x".repeat(500)).is_empty(), "an over-long name is dropped");
 }
+
+#[test]
+fn mac_font_families_drop_hidden_system_families_and_follow_the_linux_rules() {
+    use anix_lib::commands::mac_fonts::visible_families;
+    let names = [".SF NS", "Helvetica Neue", ".Apple Color Emoji UI", "Menlo", "helvetica neue", "", "Avenir"];
+    assert_eq!(
+        visible_families(names.iter().map(|name| name.to_string())),
+        vec!["Avenir", "Helvetica Neue", "Menlo"]
+    );
+    assert!(visible_families(Vec::<String>::new()).is_empty(), "no families, no fonts");
+    assert!(visible_families(["x".repeat(500)]).is_empty(), "an over-long name is dropped");
+}

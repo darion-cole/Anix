@@ -12,6 +12,7 @@ pub mod library;
 pub mod local_library;
 pub mod local_media;
 pub mod local_scanner;
+pub mod mac_fonts;
 #[cfg(target_os = "macos")]
 pub mod mac_updates;
 pub mod mal;

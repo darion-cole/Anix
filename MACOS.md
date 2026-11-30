@@ -35,6 +35,7 @@ brew install --cask vlc
 | Local `.mkv` files | Play in the embedded player. (The web player cannot play MKV.) |
 | External mpv / VLC | Works. Anix finds Homebrew programs and `VLC.app` even when started from the Dock. |
 | Anime4K upscaling | Works in the embedded player, and in external mpv. Fast, Balanced and HQ; Balanced (macOS fork addition) keeps HQ's first stage at about half its GPU load. |
+| Subtitle font choice | Lists the Mac's installed fonts (Core Text instead of Linux's fontconfig). |
 | Media keys / lock screen controls | Not available (Linux MPRIS). |
 | Release notifications | Shown, but clicking one does not open the anime. |
 | "Alerts while Anix is closed" | Not functional on macOS (it uses Linux login services). |
@@ -92,6 +93,8 @@ The changes are small and kept in a few places, so most upstream releases merge 
   updater (tests in `src-tauri/tests/mac_update_tests.rs`). `commands/updates.rs` hands over to
   it on macOS, and `components/UpdateDialog.tsx` shows a macOS hint
   (`updateDialog.installHintMac` in every locale).
+- `src-tauri/src/commands/mac_fonts.rs`: the subtitle font list from Core Text, since macOS has
+  no `fc-list` (`commands/fonts.rs` hands over to it; test in `system_tests.rs`).
 - `src-tauri/src/notifier.rs`: notifications without the Linux click action.
 - `src-tauri/src/mpris.rs`: MPRIS commands do nothing on macOS.
 - `src-tauri/src/embedded_mpv/mod.rs`: `layer_macos` on macOS, the bundled libmpv path

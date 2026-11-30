@@ -26,6 +26,10 @@ pub fn parse_fc_families(output: &str) -> Vec<String> {
 /// Installed font families; empty when fontconfig's `fc-list` is missing or fails.
 #[tauri::command]
 pub async fn list_system_fonts() -> Vec<String> {
+    // macOS has no fontconfig; Core Text lists the installed families there.
+    #[cfg(target_os = "macos")]
+    return tokio::task::spawn_blocking(crate::commands::mac_fonts::installed_families).await.unwrap_or_default();
+    #[allow(unreachable_code, reason = "macOS returns above")]
     tokio::task::spawn_blocking(|| {
         let output = Command::new("fc-list").args(["--format", "%{family[0]}\\n"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
         match output {
