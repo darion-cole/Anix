@@ -210,7 +210,7 @@ jobs:
             changes=$(awk -v head="## $version" '$0 == head { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md | sed '/./,$!d' | head -n 60)
           fi
           if [ -n "$prev" ]; then
-            mac=$(git log --no-merges --format='%s' "$prev..HEAD" | grep -iE '^[a-z]+\(macos[^)]*\): ' | sed -E 's/^[a-z]+\([^)]*\): /- /' | head -n 20 || true)
+            mac=$(git log --no-merges --format='%s' "$prev..HEAD" | grep -iE '^(feat|fix)\(macos[^)]*\): ' | sed -E 's/^[a-z]+\([^)]*\): /- /' | head -n 20 || true)
           else
             mac=""
           fi
