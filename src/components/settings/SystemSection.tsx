@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
-import { Cpu, FileText, FolderOpen } from 'lucide-react';
+import { Cpu, ExternalLink, FileText, FolderOpen } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { Switch } from '../ui/Switch';
 import { Spinner } from '../ui/Spinner';
@@ -23,6 +23,8 @@ import { selfTestSummary } from './PlayerEngineSettings';
 import { t, type TKey } from '../../i18n';
 import { Meme, MemeImage } from '../meme/Meme';
 import { CustomSelect } from '../CustomSelect';
+import { useOpenExternal } from '../../hooks/useOpenExternal';
+import { isMacOS, MAC_SUPPORT_URL } from '../../lib/platform';
 
 const VENDOR_LABELS: Record<string, string> = { intel: 'Intel', amd: 'AMD', nvidia: 'NVIDIA' };
 
@@ -180,6 +182,21 @@ const GoBackRow: React.FC = () => {
         <Button variant={asked ? 'primary' : 'secondary'} size="sm" disabled={busy} onClick={() => (asked ? goBack() : setAsked(true))}>
           {busy ? <Spinner size="sm" label={t('systemSection.goingBack')} /> : null}
           {asked ? t('systemSection.goBackNow', { version }) : t('systemSection.goBackTo', { version })}
+        </Button>
+      )}
+    </Row>
+  );
+};
+
+/** macOS build only: a link to tip the person who keeps the Mac version going. */
+const SupportMacRow: React.FC = () => {
+  const openExternal = useOpenExternal();
+  return (
+    <Row label={t('systemSection.supportMac')} hint={t('systemSection.supportMacHint')}>
+      {() => (
+        <Button variant="secondary" size="sm" onClick={() => openExternal(MAC_SUPPORT_URL)}>
+          <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
+          {t('systemSection.supportMacButton')}
         </Button>
       )}
     </Row>
@@ -409,6 +426,7 @@ export const SystemSection: React.FC = () => {
           </Button>
         )}
       </Row>
+      {isMacOS() && <SupportMacRow />}
     </Section>
   );
 };
