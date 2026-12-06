@@ -127,13 +127,30 @@ jobs:
       - name: Add libmpv to the app
         run: |
           set -euo pipefail
-          rm -rf src-tauri/mac-frameworks src-tauri/libmpv-licenses
-          mkdir -p src-tauri/mac-frameworks src-tauri/libmpv-licenses
+          rm -rf src-tauri/mac-frameworks src-tauri/licenses
+          mkdir -p src-tauri/mac-frameworks src-tauri/licenses
           cp "$ANIX_LIBMPV_DIR"/out/Frameworks/*.dylib src-tauri/mac-frameworks/
-          cp "$ANIX_LIBMPV_DIR"/out/licenses/* src-tauri/libmpv-licenses/
+          cp "$ANIX_LIBMPV_DIR"/out/licenses/* src-tauri/licenses/
+          # The app is handed out publicly: it carries Anix's own MIT licence, the notices for
+          # the parts that are not MIT (the meme pack among them), and where the source of
+          # this build and of the LGPL libraries can be had.
+          cp LICENSE src-tauri/licenses/Anix-LICENSE.txt
+          cp THIRD-PARTY-NOTICES.md src-tauri/licenses/THIRD-PARTY-NOTICES.md
+          pins=$(grep -E '^[A-Z0-9]+_(VERSION|TAG)=' scripts/build-libmpv-lgpl-macos.sh | sed 's/^/  /')
+          {
+            echo "Anix for macOS: an unofficial build of Anix (https://github.com/MaidLover69/Anix)."
+            echo "Source of this build: https://github.com/${{ github.repository }}/tree/$(git rev-parse HEAD)"
+            echo
+            echo "The libraries in Contents/Frameworks (libmpv, FFmpeg, libplacebo, FriBidi and the"
+            echo "others listed here) are built from their unmodified upstream releases by"
+            echo "scripts/build-libmpv-lgpl-macos.sh in that source, at these versions:"
+            echo "$pins"
+            echo "They are LGPL or more permissive and are loaded as separate files, so you may replace"
+            echo "them with your own builds. Their licence texts are in this folder."
+          } > src-tauri/licenses/SOURCE.txt
           # The set's file names carry library versions, so the bundle list is made here.
           (cd src-tauri && ls mac-frameworks/*.dylib) | jq -R . | jq -s \
-            '{bundle: {macOS: {frameworks: .}, resources: ["resources/anime4k/*", "libmpv-licenses/*"]}}' \
+            '{bundle: {macOS: {frameworks: .}, resources: ["resources/anime4k/*", "licenses/*"]}}' \
             > src-tauri/tauri.libmpv.conf.json
           cat src-tauri/tauri.libmpv.conf.json
           du -sh src-tauri/mac-frameworks
@@ -184,13 +201,23 @@ jobs:
           sha=$(shasum -a 256 "$archive" | cut -d' ' -f1)
           size=$(stat -f%z "$archive")
 
+          # Notes for people, not commit subjects: upstream's changelog section when the
+          # version is new, then the Mac-only changes since the previous build.
           prev=$(git tag --list 'mac-v*' --sort=-creatordate | head -n1 || true)
-          if [ -n "$prev" ]; then
-            notes=$(git log --no-merges --format='- %s' "$prev..HEAD" | head -n 30)
-          else
-            notes=$(git log --no-merges --format='- %s' -n 15)
+          prev_version=$(printf '%s' "$prev" | sed -E 's/^mac-v(.*)-b[0-9]+$/\1/')
+          changes=""
+          if [ "$prev_version" != "$version" ]; then
+            changes=$(awk -v head="## $version" '$0 == head { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md | sed '/./,$!d' | head -n 60)
           fi
-          [ -n "$notes" ] || notes="Rebuild of Anix ${version} for macOS."
+          if [ -n "$prev" ]; then
+            mac=$(git log --no-merges --format='%s' "$prev..HEAD" | grep -iE '^[a-z]+\(macos[^)]*\): ' | sed -E 's/^[a-z]+\([^)]*\): /- /' | head -n 20 || true)
+          else
+            mac=""
+          fi
+          notes="Anix ${version} for Apple Silicon Macs (build ${BUILD})."
+          [ -n "$changes" ] && notes=$(printf '%s\n\n%s' "$notes" "$changes")
+          [ -n "$mac" ] && notes=$(printf '%s\n\n### macOS\n%s' "$notes" "$mac")
+          [ -n "$changes$mac" ] || notes=$(printf '%s\n\nRebuild with no changes you will notice.' "$notes")
 
           jq -n \
             --arg version "$version" --argjson build "$BUILD" \

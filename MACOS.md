@@ -40,6 +40,7 @@ brew install --cask vlc
 | Release notifications | Shown, but clicking one does not open the anime. |
 | "Alerts while Anix is closed" | Not functional on macOS (it uses Linux login services). |
 | In-app updater | Settings › Check for updates installs new macOS builds in place (below). |
+| Support link | Settings › System › Support the Mac version opens the Mac maintainer's Ko-fi page (macOS build only, `MAC_SUPPORT_URL` in `src/lib/platform.ts`). |
 | App data | `~/Library/Application Support/anix` |
 
 ## Updates
@@ -123,7 +124,7 @@ The changes are small and kept in a few places, so most upstream releases merge 
 ## Libraries bundled in the macOS app
 
 The embedded player's libraries are built from source by `scripts/build-libmpv-lgpl-macos.sh`
-and their licence texts ship in `Anix.app/Contents/Resources/libmpv-licenses`:
+and their licence texts ship in `Anix.app/Contents/Resources/licenses`, with Anix's own licence, the third-party notices and `SOURCE.txt` (where this build's source and the library versions are):
 
 | Component | Licence |
 |---|---|

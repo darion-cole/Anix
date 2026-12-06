@@ -127,5 +127,5 @@ release/
 *.deb
 *.rpm
 src-tauri/mac-frameworks/
-src-tauri/libmpv-licenses/
+src-tauri/licenses/
 src-tauri/tauri.libmpv.conf.json
