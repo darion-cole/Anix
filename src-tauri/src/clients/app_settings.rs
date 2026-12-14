@@ -129,7 +129,7 @@ impl NetworkSettings {
 static CACHED: Lazy<Mutex<Option<(Instant, NetworkSettings)>>> = Lazy::new(|| Mutex::new(None));
 
 fn read_from_disk() -> NetworkSettings {
-    let Ok(dir) = crate::db::get_config_dir() else {
+    let Some(dir) = crate::db::config_dir_path() else {
         return NetworkSettings::default();
     };
     match std::fs::read_to_string(dir.join("settings.json")) {
@@ -138,6 +138,11 @@ fn read_from_disk() -> NetworkSettings {
             .unwrap_or_default(),
         Err(_) => NetworkSettings::default(),
     }
+}
+
+/// Forgets the cached settings; called after a save so the next read sees it.
+pub fn invalidate() {
+    *CACHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Current settings, re-read from disk at most every few seconds so a change made in the

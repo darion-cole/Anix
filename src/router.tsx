@@ -7,31 +7,36 @@ import {
   useNavigate,
   useNavigationType,
   useParams,
-} from 'react-router-dom';
+} from 'react-router';
 import { onOpenUrl, getCurrent } from '@tauri-apps/plugin-deep-link';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { TitleBar } from './components/TitleBar';
 import { OfflineBanner } from './components/OfflineBanner';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/Toast';
-import { AuthDialog } from './components/AuthDialog';
-import { UpdateDialog } from './components/UpdateDialog';
 import { EngineConfirmDialog } from './components/player/EngineConfirmDialog';
 import { FastDrawingConfirmDialog } from './components/FastDrawingConfirmDialog';
-import { CommandPalette } from './components/CommandPalette';
-import { HotkeyCheatSheet } from './components/HotkeyCheatSheet';
+import { PlayerHost } from './components/player/PlayerHost';
 import { Button } from './components/ui/Button';
 import { EmptyState } from './components/ui/EmptyState';
-import { hasOpenModal } from './components/ui/Modal';
 import { usePluginEvents } from './hooks/usePlugins';
 import { useExternalUpscaling } from './hooks/useExternalUpscaling';
-import { usePartyFollow } from './hooks/useWatchParty';
-import { usePlayful } from './hooks/useSettings';
+import { usePartyFollow } from './hooks/usePartyFollow';
+import { useCheckUpdate, usePlayful, useSaveSettings, useSettings } from './hooks/useSettings';
+import { shouldPromptUpdate } from './lib/version';
+import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
+import { useSessionRestore } from './hooks/useSessionRestore';
+import { useShortcutSync } from './hooks/useShortcuts';
+import { useTabSync } from './hooks/useNavHistory';
+import { savedScroll, setScroll } from './stores/tabsStore';
 import { useUIStore } from './stores/uiStore';
 import { t } from './i18n';
 import { Home } from './screens/Home';
-import { openAnimeId, parseAnimeId, parseDeepLink } from './lib/routes';
+import { openAnimeId, parseAnimeId, parseDeepLink, parseVerifyLink } from './lib/routes';
+import { errorMessage } from './components/ui/ErrorState';
+import { VerifyLinkDialog, type VerifyLinkTarget } from './components/VerifyLinkDialog';
 
 // Home is in the first file; the other screens (and the player's hls.js) load on their first visit,
 // which keeps the start-up file small. Once loaded, a screen renders at once on later visits.
@@ -44,7 +49,18 @@ const Settings = React.lazy(() => import('./screens/Settings').then((m) => ({ de
 const Notifications = React.lazy(() =>
   import('./screens/Notifications').then((m) => ({ default: m.Notifications })),
 );
+// The shortcut list loads when it is first opened.
+const HotkeyCheatSheet = React.lazy(() =>
+  import('./components/HotkeyCheatSheet').then((m) => ({ default: m.HotkeyCheatSheet })),
+);
+// The command palette loads when it is first opened (it mounts its body only while open anyway).
+const CommandPalette = React.lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
 const Downloads = React.lazy(() => import('./screens/Downloads').then((m) => ({ default: m.Downloads })));
+// The sign-in dialog loads when it is first opened (Modal renders nothing while closed anyway).
+const AuthDialog = React.lazy(() => import('./components/AuthDialog').then((m) => ({ default: m.AuthDialog })));
+const UpdateDialog = React.lazy(() => import('./components/UpdateDialog').then((m) => ({ default: m.UpdateDialog })));
 const BulkDownloadDialog = React.lazy(() =>
   import('./components/BulkDownloadDialog').then((m) => ({ default: m.BulkDownloadDialog })),
 );
@@ -52,14 +68,37 @@ const BulkDownloadDialog = React.lazy(() =>
 // The URL the app was launched with is delivered once; later mounts must not replay it.
 let launchUrlHandled = false;
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  return (
-    target.tagName === 'INPUT' ||
-    target.tagName === 'TEXTAREA' ||
-    target.tagName === 'SELECT' ||
-    target.isContentEditable
-  );
+/** How often a pending update window looks for a moment with no other dialog open. */
+const PROMPT_RETRY_MS = 3000;
+
+/**
+ * Opens the update window by itself for a newer release; true once it has been opened, so the
+ * window (loaded on first use) stays mounted and keeps an install's progress.
+ */
+function useUpdatePrompt(): boolean {
+  const updateDialogOpen = useUIStore((s) => s.updateDialogOpen);
+  const setUpdateDialogOpen = useUIStore((s) => s.setUpdateDialogOpen);
+  const latest = useCheckUpdate().data?.version;
+  const settings = useSettings().data;
+  const saveSettings = useSaveSettings().mutate;
+  const path = useLocation().pathname;
+  const prompted = settings?.update_prompted_version;
+  // A newer release opens this window once by itself, when no other dialog (setup, player
+  // check) is showing and not over the player. Settings › About can still open it any time.
+  useEffect(() => {
+    if (!settings || updateDialogOpen || !shouldPromptUpdate(latest, prompted, path)) return;
+    const timer = window.setInterval(() => {
+      if (document.querySelector('[role="dialog"]')) return;
+      window.clearInterval(timer);
+      saveSettings({ update_prompted_version: latest });
+      setUpdateDialogOpen(true);
+    }, PROMPT_RETRY_MS);
+    return () => window.clearInterval(timer);
+  }, [settings, latest, prompted, path, updateDialogOpen, saveSettings, setUpdateDialogOpen]);
+
+  const [opened, setOpened] = React.useState(false);
+  if (updateDialogOpen && !opened) setOpened(true);
+  return opened;
 }
 
 const AppLayout: React.FC = () => {
@@ -72,8 +111,9 @@ const AppLayout: React.FC = () => {
   usePluginEvents();
   useExternalUpscaling();
   // A watch party guest goes wherever the host's episode is.
-  usePartyFollow();
+  const partyCheck = usePartyFollow();
 
+  const updateOpened = useUpdatePrompt();
   const commandPaletteOpen = useUIStore((s) => s.commandPaletteOpen);
   const playful = usePlayful();
   const setCommandPaletteOpen = useUIStore((s) => s.setCommandPaletteOpen);
@@ -81,8 +121,33 @@ const AppLayout: React.FC = () => {
   const setHotkeyCheatSheetOpen = useUIStore((s) => s.setHotkeyCheatSheetOpen);
   // The bulk download dialog loads on first open, which keeps it out of the start-up file.
   const bulkDownloadOpen = useUIStore((s) => s.bulkDownloadDialogOpen);
+  const authDialogOpen = useUIStore((s) => s.authDialogOpen);
 
-  // Deep links: anix://anime/:id (and the older anilili://), at launch and while running (the single-instance
+  const showToast = useUIStore((s) => s.showToast);
+  // A verify link is ignored while its confirm dialog is open or its check is being opened.
+  const [verifyTarget, setVerifyTarget] = React.useState<VerifyLinkTarget | null>(null);
+  const verifyBusy = useRef(false);
+  const failVerify = React.useCallback(
+    (err: unknown) => showToast({ type: 'error', title: t('useSiteVerification.openFailed'), message: errorMessage(err) }),
+    [showToast],
+  );
+  const finishVerify = React.useCallback(() => {
+    verifyBusy.current = false;
+    setVerifyTarget(null);
+  }, []);
+  const openVerify = React.useCallback(
+    (target: VerifyLinkTarget) => {
+      setVerifyTarget(null);
+      invoke('open_extension_verification', { id: target.id })
+        .catch(failVerify)
+        .finally(() => {
+          verifyBusy.current = false;
+        });
+    },
+    [failVerify],
+  );
+
+  // Deep links: anix://anime/:id and anix://verify/:extension (and the older anilili://), at launch and while running (the single-instance
   // plugin forwards a second launch to this listener).
   useEffect(() => {
     let cancelled = false;
@@ -93,6 +158,19 @@ const AppLayout: React.FC = () => {
         const id = parseDeepLink(url);
         if (id !== null) {
           navigate(`/detail/${id}`);
+          return;
+        }
+        const extension = parseVerifyLink(url);
+        if (extension !== null) {
+          // Only asks: the backend checks the id (no search, no window) and the user confirms first.
+          if (verifyBusy.current) return;
+          verifyBusy.current = true;
+          invoke<string>('prepare_extension_verification', { id: extension })
+            .then((name) => setVerifyTarget({ id: extension, name }))
+            .catch((err) => {
+              verifyBusy.current = false;
+              failVerify(err);
+            });
           return;
         }
         console.warn('[DeepLink] ignored unsupported URL:', url);
@@ -124,7 +202,7 @@ const AppLayout: React.FC = () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [navigate]);
+  }, [navigate, failVerify]);
 
   // A clicked release alert or tray item: the backend sends the id of the anime to open
   // (negative for a stand-in while AniList does not list it).
@@ -151,53 +229,24 @@ const AppLayout: React.FC = () => {
     };
   }, [navigate]);
 
-  // Global hotkeys: Ctrl/Cmd+K (palette, works while typing) and ? (shortcut list).
-  useEffect(() => {
-    const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat || e.isComposing) return;
-      const ui = useUIStore.getState();
-
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        // Another dialog is in front: do not stack the palette on top of it.
-        if (!ui.commandPaletteOpen && hasOpenModal()) return;
-        ui.setCommandPaletteOpen(!ui.commandPaletteOpen);
-        return;
-      }
-
-      if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (isEditableTarget(e.target)) return;
-        if (ui.hotkeyCheatSheetOpen) {
-          e.preventDefault();
-          ui.setHotkeyCheatSheetOpen(false);
-        } else if (!hasOpenModal()) {
-          e.preventDefault();
-          ui.setHotkeyCheatSheetOpen(true);
-        }
-      }
-    };
-
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, []);
+  useGlobalShortcuts();
+  useSessionRestore();
+  useShortcutSync();
 
   // Scroll: a new screen starts at the top; Back/Forward returns to where it was.
   const mainRef = useRef<HTMLElement>(null);
-  const scrollPositions = useRef(new Map<string, number>());
-  const locationKeyRef = useRef(location.key);
-
-  useLayoutEffect(() => {
+  // A move the tab store made (back, forward, a tab switch) restores the scroll; a replace keeps it; a new page starts at the top.
+  const replaced = useRef(false);
+  replaced.current = navigationType === 'REPLACE';
+  useTabSync((restored) => {
     const main = mainRef.current;
-    locationKeyRef.current = location.key;
     if (!main) return;
-    if (navigationType === 'REPLACE') {
-      scrollPositions.current.set(location.key, main.scrollTop);
-    } else {
-      main.scrollTop = navigationType === 'POP' ? scrollPositions.current.get(location.key) ?? 0 : 0;
-    }
-  }, [location.key, navigationType]);
+    if (restored) main.scrollTop = savedScroll();
+    else if (!replaced.current) main.scrollTop = 0;
+  });
 
   return (
+    <>
     <div className="ui-app flex h-screen w-screen flex-col overflow-hidden bg-bg-page text-text-primary select-none">
       <TitleBar />
       <OfflineBanner />
@@ -207,7 +256,7 @@ const AppLayout: React.FC = () => {
 
         <main
           ref={mainRef}
-          onScroll={(e) => scrollPositions.current.set(locationKeyRef.current, e.currentTarget.scrollTop)}
+          onScroll={(e) => setScroll(e.currentTarget.scrollTop)}
           // The 6px scrollbar gutter is always reserved, so content keeps its width whether or
           // not a screen is long enough to scroll; the right padding is 6px less to balance it.
           className={`h-full min-w-0 flex-1 ${
@@ -232,24 +281,38 @@ const AppLayout: React.FC = () => {
       </div>
 
       <ToastContainer placement={isWatchScreen ? 'top-center' : 'bottom-right'} />
-      <AuthDialog />
+      {authDialogOpen && (
+        <React.Suspense fallback={null}>
+          <AuthDialog />
+        </React.Suspense>
+      )}
       {bulkDownloadOpen && (
         <React.Suspense fallback={null}>
           <BulkDownloadDialog />
         </React.Suspense>
       )}
-      <UpdateDialog />
+      {updateOpened && (
+        <React.Suspense fallback={null}>
+          <UpdateDialog />
+        </React.Suspense>
+      )}
       <EngineConfirmDialog />
       <FastDrawingConfirmDialog />
-      <CommandPalette
-        isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-      />
-      <HotkeyCheatSheet
-        isOpen={hotkeyCheatSheetOpen}
-        onClose={() => setHotkeyCheatSheetOpen(false)}
-      />
+      <VerifyLinkDialog target={verifyTarget} onOpen={openVerify} onCancel={finishVerify} />
+      {commandPaletteOpen && (
+        <React.Suspense fallback={null}>
+          <CommandPalette isOpen onClose={() => setCommandPaletteOpen(false)} />
+        </React.Suspense>
+      )}
+      {hotkeyCheatSheetOpen && (
+        <React.Suspense fallback={null}>
+          <HotkeyCheatSheet isOpen onClose={() => setHotkeyCheatSheetOpen(false)} />
+        </React.Suspense>
+      )}
     </div>
+    {/* The playback session outlives the Watch screen; its corner frame sits outside `.ui-app`, whose mask has a hole for embedded mpv there. */}
+    <PlayerHost onClosed={partyCheck} />
+    </>
   );
 };
 

@@ -1285,6 +1285,8 @@ pub struct EngineStatus {
     pub selftest: Option<SelfTest>,
     /// Engine changes apply after a restart; this is the engine of the running app.
     pub running_engine: &'static str,
+    /// This run started in safe mode (the page then reopens no earlier screen).
+    pub safe_mode: bool,
 }
 
 #[tauri::command]
@@ -1306,6 +1308,7 @@ pub async fn embedded_mpv_status() -> EngineStatus {
         hwdec: HWDEC.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         selftest: state.selftest,
         running_engine: if available { "mpv" } else { "web" },
+        safe_mode: crate::system::safe_mode::active(),
     }
 }
 
@@ -1396,12 +1399,12 @@ pub async fn embedded_mpv_take_route() -> Option<String> {
     route.filter(|_| !crate::system::safe_mode::active())
 }
 
-/// Empties the on-disk video cache folder; returns the bytes freed.
+/// Empties the on-disk video cache folder and the seek-bar thumbnails; returns the bytes freed.
 #[tauri::command]
 pub async fn embedded_mpv_clear_cache() -> Result<u64, String> {
-    let Some(dir) = cache_dir() else { return Ok(0) };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(0) };
-    let mut freed = 0;
+    let mut freed = crate::thumbnails::clear_cache();
+    let Some(dir) = cache_dir() else { return Ok(freed) };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(freed) };
     for entry in entries.flatten() {
         let path = entry.path();
         let meta = match std::fs::symlink_metadata(&path) {

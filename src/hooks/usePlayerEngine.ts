@@ -7,6 +7,7 @@ import { startLevelIndex } from '../lib/resolution';
 import { buildProxyUrl } from '../lib/streamProxy';
 import type { StreamItem } from '../types';
 import { t } from '../i18n';
+import { isSoundOutputFailure } from '../lib/mediaError';
 
 export type EnginePhase = 'loading' | 'ready' | 'error';
 
@@ -19,6 +20,9 @@ export interface QualityLevel {
 export interface MediaTrackOption {
   id: number;
   label: string;
+  /** The track's language tag and own title, for the menus' names (`lib/tracks.ts`). */
+  lang?: string | null;
+  title?: string | null;
 }
 
 export interface PlayerEngineOptions {
@@ -98,6 +102,8 @@ function toTrackOptions(tracks: MediaPlaylist[]): MediaTrackOption[] {
   return tracks.map((track) => ({
     id: track.id,
     label: track.name || track.lang || t('usePlayerEngine.trackNumber', { number: track.id + 1 }),
+    lang: track.lang,
+    title: track.name,
   }));
 }
 
@@ -122,6 +128,7 @@ function describeHlsError(data: ErrorData): string {
 
 function describeMediaError(error: MediaError | null): string {
   const detail = error?.message ? ` (${error.message})` : '';
+  if (isSoundOutputFailure(error?.message)) return t('usePlayerEngine.soundOutputFailed') + detail;
   switch (error?.code) {
     case MediaError.MEDIA_ERR_NETWORK:
       return t('usePlayerEngine.videoNetworkError') + detail;

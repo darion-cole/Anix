@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import clsx from 'clsx';
-import { useLocation } from 'react-router-dom';
+import { useLocation } from 'react-router';
 import { invoke } from '@tauri-apps/api/core';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { CustomSelect } from '../CustomSelect';
@@ -256,6 +256,16 @@ export const PlayerEngineSettings: React.FC<PlayerEngineSettingsProps> = ({ sett
               onChange={(checked) => onChange('player_disk_cache', checked)}
             />
           </div>
+        )}
+      </Row>
+      <Row label={t('playerEngineSettings.cornerPlayer')} hint={t('playerEngineSettings.cornerPlayerHint')}>
+        {({ labelId, hintId }) => (
+          <Switch
+            aria-labelledby={labelId}
+            aria-describedby={hintId}
+            checked={settings.corner_player !== false}
+            onChange={(checked) => onChange('corner_player', checked)}
+          />
         )}
       </Row>
     </>

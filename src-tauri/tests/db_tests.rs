@@ -726,9 +726,9 @@ async fn schedule_cache_serves_fresh_rows_and_deletes_expired_ones_on_write() {
     let entries: Vec<AiringEntry> = Vec::new();
     let now = db::current_unix_timestamp();
 
-    db::cache_schedule(&pool, 100, 200, &entries).await.unwrap();
-    assert!(db::get_cached_schedule(&pool, 100, 200).await.unwrap().is_some());
-    assert!(db::get_cached_schedule(&pool, 100, 201).await.unwrap().is_none());
+    db::cache_schedule(&pool, 100, 200, &entries, false).await.unwrap();
+    assert!(db::get_cached_schedule(&pool, 100, 200, false).await.unwrap().is_some());
+    assert!(db::get_cached_schedule(&pool, 100, 201, false).await.unwrap().is_none());
 
     // Three windows from earlier days: two expired, one still inside the TTL.
     for (from_ts, age) in [(1, db::SCHEDULE_CACHE_TTL_S + 10), (2, 5 * 86_400), (3, db::SCHEDULE_CACHE_TTL_S - 60)] {
@@ -743,10 +743,10 @@ async fn schedule_cache_serves_fresh_rows_and_deletes_expired_ones_on_write() {
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM schedule_cache").await, 4);
 
     // An expired row is not served even before it is deleted.
-    assert!(db::get_cached_schedule(&pool, 1, 2).await.unwrap().is_none());
-    assert!(db::get_cached_schedule(&pool, 3, 4).await.unwrap().is_some());
+    assert!(db::get_cached_schedule(&pool, 1, 2, false).await.unwrap().is_none());
+    assert!(db::get_cached_schedule(&pool, 3, 4, false).await.unwrap().is_some());
 
-    db::cache_schedule(&pool, 300, 400, &entries).await.unwrap();
+    db::cache_schedule(&pool, 300, 400, &entries, false).await.unwrap();
 
     let left: Vec<i64> = sqlx::query("SELECT from_ts FROM schedule_cache ORDER BY from_ts")
         .fetch_all(&pool)
@@ -1241,5 +1241,55 @@ async fn bookmarks_table_is_added_to_an_older_database_without_losing_rows() {
     let pool = db::init_db_at(&path).await.expect("reopen");
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM episode_bookmarks").await, 1);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM watch_history").await, 1);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn a_cached_schedule_is_served_only_under_the_hide_adult_setting_it_was_made_with() {
+    // Arrange: a window cached while adult titles were shown
+    let pool = memory_db().await;
+    db::cache_schedule(&pool, 10, 20, &[], false).await.unwrap();
+    // Act / Assert
+    assert!(db::get_cached_schedule(&pool, 10, 20, false).await.unwrap().is_some());
+    assert!(db::get_cached_schedule(&pool, 10, 20, true).await.unwrap().is_none());
+    db::cache_schedule(&pool, 10, 20, &[], true).await.unwrap();
+    assert!(db::get_cached_schedule(&pool, 10, 20, true).await.unwrap().is_some());
+    assert!(db::get_cached_schedule(&pool, 10, 20, false).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn the_download_owner_column_is_added_to_an_older_downloads_table_and_keeps_its_rows() {
+    let tmp = TempDir::new("download_owner");
+    let path = tmp.db_path();
+
+    // A downloads table from before the language and owner columns, with a running row.
+    let old = raw_pool(&path).await;
+    sqlx::query(
+        "CREATE TABLE downloads (id TEXT PRIMARY KEY, anilist_id INTEGER NOT NULL, episode_num REAL NOT NULL, episode_title TEXT, \
+         series_title TEXT NOT NULL, series_cover TEXT, provider TEXT NOT NULL, category TEXT NOT NULL, quality TEXT NOT NULL, \
+         status TEXT NOT NULL DEFAULT 'QUEUED', progress REAL DEFAULT 0.0, file_path TEXT, file_size INTEGER, duration_s REAL, \
+         error_msg TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    )
+    .execute(&old)
+    .await
+    .expect("old downloads");
+    sqlx::query("INSERT INTO downloads (id, anilist_id, episode_num, series_title, provider, category, quality, status, created_at, updated_at) VALUES ('old', 5, 2.0, 'Show', 'auto', 'sub', 'best', 'DOWNLOADING', 1788549737000, 1788549737000)")
+        .execute(&old)
+        .await
+        .expect("old row");
+    old.close().await;
+
+    let pool = db::init_db_at(&path).await.expect("migrate");
+    assert!(db::list_download_owners(&pool).await.unwrap().is_empty(), "an old row has no owner");
+    assert_eq!(db::get_download_by_id(&pool, "old").await.unwrap().unwrap().status, "DOWNLOADING");
+    assert_eq!(db::reconcile_stale_downloads(&pool).await.unwrap(), 1, "the app's own cleanup still takes an unowned row");
+    db::create_download_owned(&pool, &download("cli", 3.0), Some("1:2")).await.unwrap();
+    assert_eq!(db::list_download_owners(&pool).await.unwrap(), vec![("cli".to_string(), "1:2".to_string())]);
+    pool.close().await;
+
+    // Opening again adds nothing twice and loses nothing.
+    let pool = db::init_db_at(&path).await.expect("reopen");
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM downloads").await, 2);
+    assert_eq!(db::list_download_owners(&pool).await.unwrap().len(), 1);
     pool.close().await;
 }

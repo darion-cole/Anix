@@ -351,7 +351,9 @@ pub async fn fetch_subtitle_files(subtitles: &[ExternalSubtitle], referer: Optio
                 tokio::fs::read(local).await.ok()?
             } else {
                 let url = validate_media_url(&sub.url).ok()?;
-                crate::clients::net_guard::check_public_url(&url::Url::parse(&url).ok()?).ok()?;
+                let target = url::Url::parse(&url).ok()?;
+                crate::clients::net_guard::check_public_url(&target).ok()?;
+                crate::clients::net_guard::check_proxied_target(&target).await.ok()?;
                 let mut request = client.get(&url).timeout(std::time::Duration::from_secs(20));
                 if let Some(r) = referer {
                     request = request.header("Referer", r);
@@ -448,10 +450,12 @@ pub async fn launch_stream_player(
             Err(e) => Err(format!("Failed to spawn {}: {}", player_bin, e)),
         };
     };
+    // Like `spawn_reaped`: a player started from a terminal must not read Anix's keys.
     let child = tokio::process::Command::from(cmd)
+        .stdin(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", player_bin, e))?;
-    tauri::async_runtime::spawn(crate::mpv_ipc::follow(app, child, socket, episode));
+    tauri::async_runtime::spawn(crate::mpv_ipc::follow(crate::mpv_ipc::AppSink(app), child, socket, episode));
     Ok(true)
 }
 

@@ -199,6 +199,29 @@ fn black_watch_switches_after_three_seconds_of_black_while_playing() {
 }
 
 #[test]
+fn black_watch_fires_when_sampled_every_half_second_for_three_seconds() {
+    // Models the render loop: a frame every 100 ms, a sample only when `sample_due`, picture black, playhead moving.
+    let mut watch = BlackWatch::default();
+    let mut fired_at = None;
+    for step in 0..60 {
+        let now = step as f64 * 0.1;
+        if watch.sample_due(now) && watch.observe(now, true, 10.0 + now) {
+            fired_at = Some(now);
+        }
+    }
+    let at = fired_at.expect("a black picture for 3 s must switch the session");
+    assert!((3.0..=3.6).contains(&at), "fired at {at}");
+}
+
+#[test]
+fn black_watch_samples_at_most_twice_a_second() {
+    let mut watch = BlackWatch::default();
+    assert!(watch.sample_due(0.0));
+    assert!(!watch.sample_due(0.3));
+    assert!(watch.sample_due(0.5));
+}
+
+#[test]
 fn cache_settings_map_to_mpv_options() {
     let dir = Path::new("/var/cache/anix/video-cache");
     let defaults = cache_options(&json!({}), dir);
@@ -527,4 +550,44 @@ fn subtitle_line_jumps_take_only_one_step_either_way() {
         assert!(seek(direction).is_err(), "sub-seek {direction} must be refused");
         assert!(step(direction).is_err(), "sub-step {direction} must be refused");
     }
+}
+
+// ---- the render layer's sampling decision (what `layer.rs` calls) ----------------------------
+
+#[test]
+fn black_sampler_takes_a_sample_every_half_second_on_one_steady_clock() {
+    // Arrange: a render loop drawing a frame every 100 ms.
+    let start = std::time::Instant::now();
+    let mut sampler = policy::BlackSampler::new(start);
+    // Act
+    let due: Vec<f64> = (0..20)
+        .filter_map(|step| sampler.due(start + std::time::Duration::from_millis(step * 100)))
+        .collect();
+    // Assert: the clock keeps running between samples, so seconds grow instead of restarting.
+    assert_eq!(due.len(), 4, "{due:?}");
+    assert!(due.windows(2).all(|w| (w[1] - w[0] - 0.5).abs() < 0.01), "{due:?}");
+    assert!(due[3] > 1.4, "{due:?}");
+}
+
+#[test]
+fn black_sampler_switches_the_session_after_three_seconds_of_black() {
+    let start = std::time::Instant::now();
+    let mut sampler = policy::BlackSampler::new(start);
+    let mut fired_at = None;
+    for step in 0..60u64 {
+        if let Some(now) = sampler.due(start + std::time::Duration::from_millis(step * 100)) {
+            if sampler.observe(now, true, 10.0 + now) {
+                fired_at = Some(now);
+            }
+        }
+    }
+    let at = fired_at.expect("a black picture for 3 s must switch the session");
+    assert!((3.0..=3.6).contains(&at), "fired at {at}");
+}
+
+#[tokio::test]
+async fn status_tells_the_page_whether_safe_mode_is_on() {
+    // Not started through `main`, so safe mode is off; the field is the one the page reads to skip reopening screens.
+    let status = serde_json::to_value(anix_lib::embedded_mpv::embedded_mpv_status().await).unwrap();
+    assert_eq!(status["safe_mode"], false);
 }

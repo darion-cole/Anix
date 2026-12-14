@@ -1070,6 +1070,11 @@ fn read_settings(settings_path: Option<&Path>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// The settings file's object (empty when there is none), for tools outside the notifier.
+pub fn settings_value() -> Value {
+    read_settings(db::config_dir_path().map(|dir| dir.join("settings.json")).as_deref())
+}
+
 /// Where notification icons are kept.
 pub fn cover_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| dir.join(db::APP_DIR_NAME).join("notification-covers"))
@@ -1221,6 +1226,12 @@ async fn show_test_notification(pool: &SqlitePool, sink: &dyn NotificationSink) 
     if crate::env_var_os("ANIX_TEST_NOTIFICATION", "ANILILI_TEST_NOTIFICATION").is_none() {
         return;
     }
+    show_sample(pool, sink).await;
+}
+
+/// Shows one sample notification (for the first bell, if there is one) without recording
+/// anything: `anix --cli dev notify-test`.
+pub async fn show_sample(pool: &SqlitePool, sink: &dyn NotificationSink) {
     let bell = db::list_notification_bells(pool)
         .await
         .ok()
@@ -1237,4 +1248,69 @@ async fn show_test_notification(pool: &SqlitePool, sink: &dyn NotificationSink) 
         note: None,
     })
     .await;
+}
+
+/// What the notifier would do at `now`, worked out without recording or showing anything.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Preview {
+    /// Notifications that would be shown now.
+    pub fire: Vec<ReleaseNotification>,
+    /// Episodes that would be recorded without a notification (too old, estimated, or from
+    /// before the bell).
+    pub silent: Vec<Airing>,
+    /// Aired episodes and tracks for which a source check would be started.
+    pub checks_start: Vec<(Airing, Category)>,
+    /// `(media_id, episode, track)` of source checks that are due now.
+    pub checks_due: Vec<(i64, i32, String)>,
+    /// The schedule could not be read; nothing above is known.
+    pub schedule_error: Option<String>,
+}
+
+/// `Notifier::step` without its writes: reads the bells, the recorded episodes and the schedule,
+/// and says what would be announced. `enabled` is the "Release notifications" setting and
+/// `limit_s` the release-check limit. Nothing is recorded and nothing is shown.
+pub async fn preview(
+    pool: &SqlitePool,
+    source: &dyn ScheduleSource,
+    enabled: bool,
+    limit_s: i64,
+    now: i64,
+) -> Result<Preview, AppError> {
+    let bells = db::list_notification_bells(pool).await?;
+    let mut preview = Preview::default();
+    if !enabled || bells.is_empty() {
+        return Ok(preview);
+    }
+    let mut notifier = Notifier::load(pool).await?;
+    notifier.refresh(source, &bells, now).await;
+    if notifier.snapshot.is_none() {
+        preview.schedule_error = Some("the airing schedule could not be read".to_string());
+        return Ok(preview);
+    }
+    let plan = notifier.plan(&bells, now);
+    preview.fire = plan.fire;
+    preview.silent = plan.mark_seen;
+    if let Some(snapshot) = notifier.snapshot.as_ref() {
+        // The real step starts one row per episode and track; rows that exist are not started again.
+        let known: HashSet<(i64, i32, String)> = sqlx::query("SELECT media_id, episode, track FROM release_checks")
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(|r| (sqlx::Row::get::<i64, _>(r, "media_id"), sqlx::Row::get::<i32, _>(r, "episode"), sqlx::Row::get::<String, _>(r, "track")))
+            .collect();
+        for airing in release_check::starts(snapshot, &bells, notifier.silenced_until, now, limit_s) {
+            for track in release_check::TRACKS {
+                if !known.contains(&(airing.media_id, airing.episode, track.as_str().to_string())) {
+                    preview.checks_start.push((airing.clone(), track));
+                }
+            }
+        }
+    }
+    let rows = release_check::pending(pool).await?;
+    preview.checks_due = release_check::plan(&rows, now, limit_s)
+        .check
+        .iter()
+        .map(|r| (r.media_id, r.episode, r.track.as_str().to_string()))
+        .collect();
+    Ok(preview)
 }

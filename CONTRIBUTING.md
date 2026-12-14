@@ -22,7 +22,7 @@ the private process in [SECURITY.md](SECURITY.md), not public issues.
 ## Setting up
 
 You need Node 22.6 or newer, a current stable Rust toolchain, and the Tauri 2 Linux libraries
-(WebKitGTK 4.1, GTK 3). Optional: a system `libmpv.so.2` for the embedded player, and `ffmpeg` for downloads.
+(WebKitGTK 4.1, GTK 3). Optional: a system `libmpv.so.2` for the embedded player, and `ffmpeg` for downloads and seek-bar previews.
 
 ```sh
 npm ci
@@ -31,6 +31,10 @@ npx --no-install tauri dev          # the app with hot reload
 
 The full guide, with the repository map, architecture and every rule, is [AGENTS.md](AGENTS.md).
 Read it before larger changes.
+
+To try things without touching your own data, use a scratch profile: `anix --cli dev profile new /tmp/anix-test`,
+then pass `--profile /tmp/anix-test` to the app or the CLI. `anix --cli dev selftest` runs a quick offline check.
+AGENTS.md, section "Testing and debugging with `anix --cli dev`", lists all the tools.
 
 ## Before you open a pull request
 

@@ -96,6 +96,15 @@ impl Source {
         }
     }
 
+    /// A source by the word a command line uses (`mal` and `myanimelist` both work).
+    pub fn parse(word: &str) -> Option<Source> {
+        let word = word.trim().to_ascii_lowercase();
+        Source::ALL.into_iter().find(|s| s.label().to_ascii_lowercase() == word).or(match word.as_str() {
+            "mal" => Some(Source::Mal),
+            _ => None,
+        })
+    }
+
     /// The least time between two requests to the catalogue.
     fn gap(self) -> Duration {
         Duration::from_millis(match self {
@@ -135,6 +144,9 @@ pub struct Served<T> {
     pub source: Source,
     /// AniList was asked for this (or paused) and another catalogue answered.
     pub fallback: bool,
+    /// The answer stopped early (the time budget ran out): usable, but not the whole result,
+    /// so it must not be kept as if it were.
+    pub partial: bool,
 }
 
 impl<T> Served<T> {
@@ -186,8 +198,14 @@ pub struct Catalogue {
     breaker: Breaker,
     pacer: Pacer,
     timeout: Duration,
+    /// The whole schedule call gets this long at least (see [`SCHEDULE_TIMEOUT`]).
+    schedule_limit: Duration,
     /// Fixed order for tests; otherwise read from the settings on every request.
     preference: Option<CatalogueSource>,
+    /// Catalogues treated as down by this instance only (`anix --cli dev catalogue --down`);
+    /// unlike the debug-only environment switch it works in release builds and no other
+    /// instance sees it.
+    down: Vec<Source>,
 }
 
 static GLOBAL: OnceCell<Arc<Catalogue>> = OnceCell::new();
@@ -274,13 +292,27 @@ impl Catalogue {
             breaker: Breaker::default(),
             pacer: Pacer::default(),
             timeout: SOURCE_TIMEOUT,
+            schedule_limit: SCHEDULE_TIMEOUT,
             preference,
+            down: Vec::new(),
         }
+    }
+
+    /// Makes `sources` fail as if they were down, for this instance only.
+    pub fn with_down(mut self, sources: Vec<Source>) -> Self {
+        self.down = sources;
+        self
     }
 
     /// A shorter per-catalogue limit (tests).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// A shorter whole-call limit for the schedule (tests).
+    pub fn with_schedule_limit(mut self, limit: Duration) -> Self {
+        self.schedule_limit = limit;
         self
     }
 
@@ -324,7 +356,7 @@ impl Catalogue {
                 continue;
             }
             self.pacer.wait(source.label(), source.gap()).await;
-            let result = if simulated_down(source) {
+            let result = if simulated_down(source) || self.down.contains(&source) {
                 Err(AppError::Network(format!("{} HTTP 503: switched off by ANIX_CATALOGUE_DOWN", source.label())))
             } else {
                 call(source).await
@@ -332,7 +364,7 @@ impl Catalogue {
             self.breaker.record(source.label(), &result);
             match result {
                 Ok(value) => {
-                    return Ok(Served { value, source, fallback: anilist_missed && source != Source::AniList })
+                    return Ok(Served { value, source, fallback: anilist_missed && source != Source::AniList, partial: false })
                 }
                 Err(e) => {
                     tracing::info!("{} could not answer: {}", source.label(), e);
@@ -381,7 +413,7 @@ impl Catalogue {
             (Err(_), Some(source)) => {
                 let position = |s: Source| sources.iter().position(|x| *x == s);
                 let fallback = position(Source::AniList).is_some_and(|anilist| Some(anilist) < position(source));
-                Ok(Served { value: Vec::new(), source, fallback })
+                Ok(Served { value: Vec::new(), source, fallback, partial: false })
             }
             (result, _) => result,
         }
@@ -585,12 +617,18 @@ impl Catalogue {
 
     pub async fn schedule(&self, from: i64, to: i64, hide_adult: bool) -> Result<Served<Vec<AiringEntry>>, AppError> {
         let sources = self.schedule_order();
-        let limit = self.timeout.max(SCHEDULE_TIMEOUT);
+        let limit = self.timeout.max(self.schedule_limit);
         let failed = std::sync::Mutex::new(HashSet::new());
-        let (sources, failed) = (&sources, &failed);
-        self.run(sources, |source| async move {
+        let partial = std::sync::atomic::AtomicBool::new(false);
+        let (sources, failed, partial_flag) = (&sources, &failed, &partial);
+        let mut served = self.run(sources, |source| async move {
             if source == Source::AniList {
-                return timed(source, limit, self.anilist.fetch_airing_schedule(from, to)).await;
+                // Stop reading pages before the whole call's limit, so a long week returns what
+                // was read instead of timing out empty-handed.
+                let (entries, partial) =
+                    timed(source, limit, self.anilist.fetch_airing_schedule_within(from, to, limit * 2 / 3)).await?;
+                partial_flag.store(partial, std::sync::atomic::Ordering::Relaxed);
+                return Ok(entries);
             }
             let mut slots = self.fallback_slots(source, from, to, hide_adult, limit).await.inspect_err(|_| {
                 failed.lock().unwrap().insert(source);
@@ -621,7 +659,9 @@ impl Catalogue {
             }
             Ok(schedule::entries(slots, hide_adult))
         })
-        .await
+        .await?;
+        served.partial = partial.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(served)
     }
 
     /// One fallback catalogue's weekly slots in the window, with `limit` for its requests.

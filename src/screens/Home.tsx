@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense } from 'react';
 import { HeroBanner } from '../components/HeroBanner';
 import { HorizontalRail } from '../components/HorizontalRail';
 import { Recommendations } from '../components/Recommendations';
@@ -7,11 +7,15 @@ import { useAnimeDetails, useHomeData } from '../hooks/useAniList';
 import { useContinueWatching } from '../hooks/useLibrary';
 import { usePlayful, useSettings } from '../hooks/useSettings';
 import { livePlaylistRow, orderHomeRows, rowKind, visibleHomeRows, type HomeRowId } from '../lib/homeRows';
-import { CustomHomeRow } from '../components/CustomHomeRow';
 import { usePlaylists } from '../hooks/usePlaylists';
 import { t, type TKey } from '../i18n';
 import { Meme, MemeFrame, useHighModule, type MemeSpot } from '../components/meme/Meme';
 import type { AnimeDetails } from '../types';
+
+// Rows the user added load with the first one, which keeps them out of the start-up file.
+const CustomHomeRow = React.lazy(() => import('../components/CustomHomeRow').then((m) => ({ default: m.CustomHomeRow })));
+
+const NewEpisodesRow = React.lazy(() => import('../components/home/NewEpisodesRow'));
 
 const CATALOG_ROWS: Record<'trending' | 'popular' | 'top_rated', { title: TKey; link: string; spot: MemeSpot }> = {
   trending: { title: 'home.trendingNow', link: '/discover?sort=TRENDING_DESC', spot: 'trendTitle' },
@@ -47,7 +51,12 @@ export const Home: React.FC = () => {
 
   const row = (id: HomeRowId): React.ReactNode => {
     const kind = rowKind(id);
-    if (kind.kind !== 'builtin') return <CustomHomeRow key={id} kind={kind} />;
+    if (kind.kind !== 'builtin')
+      return (
+        <Suspense key={id} fallback={null}>
+          <CustomHomeRow kind={kind} />
+        </Suspense>
+      );
     if (id === 'continue') {
       return <HorizontalRail key={id} title={t('home.continueWatching')} titleSpot="contTitle" historyItems={continueWatching} />;
     }
@@ -121,6 +130,10 @@ export const Home: React.FC = () => {
         </p>
       )}
 
+      {/* Empty (renders nothing) unless a switched-on bell has an unwatched aired episode. */}
+      <Suspense fallback={null}>
+        <NewEpisodesRow />
+      </Suspense>
       {order.map(row)}
     </div>
   );

@@ -188,6 +188,15 @@ pub fn site_for_origin(origin: &str) -> Option<&'static SiteSpec> {
     Some(site)
 }
 
+/// The site already made for `origin`, if any. Unlike `site_for_origin` it never makes one.
+pub fn known_site_for_origin(origin: &str) -> Option<&'static SiteSpec> {
+    let origin = normalized_origin(origin)?;
+    let mut known = DYNAMIC_SITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = known.get_mut(&origin)?;
+    entry.last_used = SITE_USES.fetch_add(1, Ordering::SeqCst) + 1;
+    Some(entry.site)
+}
+
 /// A same-origin request to make inside the site's page.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WebRequest {
@@ -1341,9 +1350,10 @@ fn close_idle_windows() {
 }
 
 pub fn window_label(site_key: &str) -> String {
+    // Every other character is spelled out, so two keys never share a label (`a.b`, `a-b`).
     let safe: String = site_key
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:x}_", u32::from(c)) })
         .collect();
     format!("site-{}", safe)
 }
@@ -1352,9 +1362,13 @@ pub fn window_title(label: &str) -> String {
     format!("Verify to continue — {}", label)
 }
 
-fn site_url(origin: &str, path: &str) -> Result<Url, AppError> {
-    Url::parse(&format!("{}{}", origin, path))
-        .map_err(|e| AppError::Other(format!("invalid site address {}: {}", origin, e)))
+/// The address a site window is pointed at; never this machine or the home network, whatever
+/// origin an extension named.
+pub fn site_url(origin: &str, path: &str) -> Result<Url, AppError> {
+    let url = Url::parse(&format!("{}{}", origin, path))
+        .map_err(|e| AppError::Other(format!("invalid site address {}: {}", origin, e)))?;
+    crate::clients::net_guard::check_public_url(&url).map_err(AppError::Other)?;
+    Ok(url)
 }
 
 fn page_event(key: &'static str, url: &Url, finished: bool) {
@@ -1387,6 +1401,7 @@ fn build_window(app: &AppHandle, site: &'static SiteSpec, url: Url) -> tauri::Re
         // Nothing a site offers is ever saved to disk from these windows.
         .on_download(|_webview, event| !matches!(event, DownloadEvent::Requested { .. }))
         .build()?;
+    crate::system::webview_privacy::apply(&window);
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             // The session lives in this window, so closing it only hides it.

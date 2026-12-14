@@ -554,6 +554,14 @@ export interface AppSettings {
   contrast?: ContrastLevel;
   /** Settings › Appearance: the root font size every rem-based size follows. */
   ui_size?: UiSize;
+  /** Settings › Shortcuts: keys the user changed, by action id (null: no key); see lib/shortcuts.ts. */
+  shortcuts?: Record<string, string | null>;
+  /** UI zoom in percent, 80 to 150 (Ctrl+= / Ctrl+-, Settings › Appearance). */
+  ui_zoom?: number;
+  /** Settings › System: the screen Anix opens on start. Unknown values mean Home. */
+  start_page?: 'home' | 'last_session';
+  /** Settings › Player: keep playing in a corner of the window when leaving the player (default on). */
+  corner_player?: boolean;
   /** Settings › Appearance: clock times in 12 or 24 hours, or as the system writes them. */
   time_format?: TimeFormat;
   /** Settings › Appearance: an anime's art behind the app (`null`: none). */
@@ -754,6 +762,11 @@ export interface PluginRepo {
 
 export type PluginStatus = 'ready' | 'disabled' | 'error';
 
+/** A plugin's manifest `regions`: works only in these countries, or everywhere except these. */
+export type PluginRegions = { only: string[] } | { except: string[] };
+
+export type PluginSubtitles = 'hard' | 'soft' | 'both';
+
 /** A streaming plugin (`list_plugins`). Its `id` is the provider key used everywhere else. */
 export interface PluginInfo {
   id: string;
@@ -772,6 +785,10 @@ export interface PluginInfo {
   sub_languages: string[];
   /** ISO 639-1 codes of the audio languages it serves dubs in. */
   dub_languages: string[];
+  /** The countries it works in (ISO 3166-1 alpha-2), as its repository tested them; null when not known. */
+  regions: PluginRegions | null;
+  /** How its subtitles come: `hard` = burned into the video; null when not known. */
+  subtitles: PluginSubtitles | null;
   servers: string[];
   /** The plugin has settings of its own (`get_plugin_config`). */
   configurable: boolean;

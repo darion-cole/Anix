@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { MpvMedia } from '../components/player/mpvMedia';
@@ -19,60 +18,12 @@ import type { StartLatch } from '../lib/startLatch';
 import { normalizeLanguage } from '../lib/languages';
 import { avoidSignsSongs } from '../lib/signsSongs';
 import { addedTrackId, duplicatesFileTrack, fileSubtitleTracks, providerIndex, subtitleAtLoad, subtitleCorrection } from '../lib/mpvSubtitles';
+import { startAfterFailure } from '../lib/mpvResume';
+import { EVENT } from './useEmbeddedMpvStatus';
 
-/** The hidden hardware decoding self-test's stored result. */
-export interface HwdecSelfTest {
-  ok: boolean;
-  driver: string;
-  mpv: string;
-  app: string;
-  /** Unix seconds. */
-  at: number;
-}
-
-/** `embedded_mpv_status`: whether the embedded player runs, and what the backend knows. */
-export interface EmbeddedMpvStatus {
-  requested: boolean;
-  available: boolean;
-  error: string | null;
-  /** `error` is only a system package without libmpv: no notice, Settings still shows it. */
-  quiet: boolean;
-  /** "Is the video player showing correctly?" must be asked now. */
-  ask_confirm: boolean;
-  /** Why the web player is used although embedded mpv was chosen before. */
-  reason: string | null;
-  /** mpv's `hwdec` value in use. */
-  hwdec: string;
-  selftest: HwdecSelfTest | null;
-  running_engine: 'mpv' | 'web';
-}
-
-export const MPV_STATUS_KEY = ['embeddedMpvStatus'] as const;
-
-export function useEmbeddedMpvStatus() {
-  const queryClient = useQueryClient();
-  // The backend reports changes (self-test done, hwdec switched, answer stored).
-  useEffect(() => {
-    let stop: (() => void) | undefined;
-    let cancelled = false;
-    listen<MpvEvent>(EVENT, ({ payload }) => {
-      if (payload.kind === 'status' || payload.kind === 'hwdec_fallback') {
-        queryClient.invalidateQueries({ queryKey: MPV_STATUS_KEY });
-      }
-    }).then((fn) => (cancelled ? fn() : (stop = fn)));
-    return () => {
-      cancelled = true;
-      stop?.();
-    };
-  }, [queryClient]);
-  return useQuery<EmbeddedMpvStatus>({
-    queryKey: MPV_STATUS_KEY,
-    queryFn: () => invoke<EmbeddedMpvStatus>('embedded_mpv_status'),
-    // The GL layer can still fail after start-up, so ask again on every mount.
-    staleTime: 0,
-    retry: false,
-  });
-}
+// The status hook lives on its own so the start-up file does not carry the whole mpv engine.
+export { MPV_STATUS_KEY, useEmbeddedMpvStatus } from './useEmbeddedMpvStatus';
+export type { EmbeddedMpvStatus, HwdecSelfTest } from './useEmbeddedMpvStatus';
 
 /** The only requests the backend accepts (see `embedded_mpv::Action`). */
 export type MpvAction =
@@ -168,7 +119,6 @@ export interface MpvTrack {
 
 export type MpvEnd = { reason: 'eof' } | { reason: 'error'; error: string };
 
-const EVENT = 'embedded-mpv';
 
 export type MpvEvent =
   | { kind: 'property'; name: string; value: number | boolean | null }
@@ -263,6 +213,8 @@ export function useMpvEngine({
     enabled
   );
   const startRef = { get current() { return startLatch.current!.value; } };
+  /** Where the stream that failed had got to, for the next one. */
+  const failedRef = useRef<{ streams: unknown; at: number }>({ streams: null, at: 0 });
   /** Play or pause asked for since loading began (null: none); the next stream after a failed one keeps it. */
   const pausedChoice = useRef<boolean | null>(null);
 
@@ -303,12 +255,15 @@ export function useMpvEngine({
       return;
     }
     const start = startRef.current;
+    // After a stream died, the next one continues where it stopped (the web engine does the same).
+    const failedAt = failedRef.current.streams === streams ? failedRef.current.at : 0;
+    const startAt = startAfterFailure(start.startAt, failedAt);
     setLoaded(false);
     const url = buildProxyUrl(proxyBase, stream);
     // The stand-in reopens this stream itself for a replay after the end.
     media.src = url;
     sendMpv({ action: 'set_pause', paused: pausedChoice.current ?? !start.autoplay });
-    mpvAction({ action: 'load', url, start: start.startAt > 0 ? start.startAt : null }).catch(
+    mpvAction({ action: 'load', url, start: startAt > 0 ? startAt : null }).catch(
       (e) => onFailRef.current(String(e))
     );
   }, [media, listening, enabled, proxyBase, streams, streamIndex]);
@@ -317,12 +272,13 @@ export function useMpvEngine({
   useEffect(() => {
     if (!media) return;
     const onError = () => {
+      failedRef.current = { streams, at: media.currentTime };
       if (streamIndex < streams.length - 1) setStreamIndex(streamIndex + 1);
       else onFailRef.current(t('useEmbeddedMpv.couldNotPlay', { reason: media.error?.message ?? t('useEmbeddedMpv.unknownError') }));
     };
     media.addEventListener('error', onError);
     return () => media.removeEventListener('error', onError);
-  }, [media, streamIndex, streams.length]);
+  }, [media, streamIndex, streams]);
 
   // The proxy URL of the extension's subtitle file `index` for the current stream. mpv renders
   // the raw file's ASS styling itself.
@@ -470,6 +426,7 @@ export function useMpvEngine({
           label: sub.language || t('useEmbeddedMpv.trackNumber', { number: index + 1 }),
           format: sub.format || 'sub',
           isDefault: !!sub.is_default,
+          lang: sub.language,
         }))
         // A downloaded file's own track already is this language (the side file would repeat it).
         .filter((option) => !(playsFile && duplicatesFileTrack(option.label, tracks))),
@@ -478,12 +435,14 @@ export function useMpvEngine({
         label: trackLabel(t, index),
         format: t.codec ?? 'sub',
         isDefault: !!t.default,
+        lang: t.lang,
+        title: t.title,
       })),
     ],
     [subtitles, tracks, playsFile]
   );
   const audioTracks = useMemo<MediaTrackOption[]>(
-    () => tracks.filter((t) => t.type === 'audio' && t.id !== null).map((t, index) => ({ id: t.id as number, label: trackLabel(t, index) })),
+    () => tracks.filter((t) => t.type === 'audio' && t.id !== null).map((t, index) => ({ id: t.id as number, label: trackLabel(t, index), lang: t.lang, title: t.title })),
     [tracks]
   );
   const audioTrack = tracks.find((t) => t.type === 'audio' && t.selected)?.id ?? -1;

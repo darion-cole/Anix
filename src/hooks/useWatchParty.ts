@@ -3,61 +3,19 @@
  * position to the backend, which hands them to the guests; a guest's player follows the host
  * and corrects drift by seeking. Both engines are driven through the same media members and
  * engine play/pause the rest of the player uses, so web player and embedded mpv behave alike.
- * `usePartyFollow` (in the app layout) takes a guest to the host's episode.
+ * `usePartyFollow` (in the app layout, `usePartyFollow.ts`) takes a guest to the host's episode.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { watchPath } from './watchProgress';
-import { ALIGN_LEAD_MS, DEAD_BAND_MS, hostPositionMs, isBufferedAhead, isNewHostState, needsAlign, pastEnd } from '../lib/watchParty';
+import { onPartyEvent } from './usePartyFollow';
+import type { PartyEvent, PartyLoad, PartyStatus, Snapshot } from './usePartyFollow';
+import {
+  ALIGN_LEAD_MS, DEAD_BAND_MS, hostPositionMs, isBufferedAhead, isNewHostState, needsAlign, pastEnd, reportPositionMs,
+} from '../lib/watchParty';
 import type { HostSample } from '../lib/watchParty';
 
-export type PartyRole = 'none' | 'host' | 'guest';
-
-export interface PartyStatus {
-  role: PartyRole;
-  code: string | null;
-  addresses: string[];
-  port: number;
-  guests: number;
-  locked: boolean;
-  waiting: boolean;
-  rtt_ms: number | null;
-}
-
-/** What the host plays (`party::protocol::Load`). */
-export interface PartyLoad {
-  anime_id: number;
-  episode: number;
-  category: 'sub' | 'dub';
-  language: string | null;
-  extension: string | null;
-  server: string | null;
-  duration_ms: number | null;
-}
-
-interface PlayState {
-  seq: number;
-  paused: boolean;
-  position_ms: number;
-  rate: number;
-  age_ms: number;
-}
-
-type PartyEvent =
-  | ({ kind: 'status' } & PartyStatus)
-  | ({ kind: 'load' } & PartyLoad)
-  | { kind: 'prepare'; seq: number; position_ms: number }
-  | ({ kind: 'state' } & PlayState)
-  | { kind: 'ended'; reason: 'left' | 'host_left' | 'lost' };
-
-interface Snapshot {
-  status: PartyStatus;
-  load: PartyLoad | null;
-  play: PartyEvent | null;
-}
+export type { PartyLoad, PartyRole, PartyStatus } from './usePartyFollow';
 
 export const NO_PARTY: PartyStatus = {
   role: 'none',
@@ -79,18 +37,6 @@ const HELD_PAUSE_MS = 2000;
 const HEARTBEAT_MS = 1000;
 const CHECK_MS = 500;
 
-function onPartyEvent(handler: (event: PartyEvent) => void): () => void {
-  let disposed = false;
-  let unlisten: (() => void) | null = null;
-  listen<PartyEvent>('party-event', ({ payload }) => handler(payload)).then((fn) => {
-    if (disposed) fn();
-    else unlisten = fn;
-  });
-  return () => {
-    disposed = true;
-    unlisten?.();
-  };
-}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
@@ -121,50 +67,6 @@ function waitFor(target: EventTarget, names: string[], ms: number): Promise<void
   });
 }
 
-/**
- * Takes a guest to the host's episode, from any screen, and back to it when the guest opens
- * another one. Ends a hosted party when the host leaves the player, and any party when the
- * window is hidden to the tray: nobody would see it still running.
- */
-export function usePartyFollow() {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const here = useRef(location);
-  here.current = location;
-  const follow = useCallback(
-    (load: PartyLoad) => {
-      const target = watchPath(load.anime_id, load.episode, load.category, null);
-      const now = here.current;
-      const sameEpisode = now.pathname === target.split('?')[0];
-      if (sameEpisode && new URLSearchParams(now.search).get('cat') === load.category) return;
-      navigate(target, { replace: now.pathname.startsWith('/watch/') });
-    },
-    [navigate]
-  );
-  useEffect(() => onPartyEvent((event) => event.kind === 'load' && follow(event)), [follow]);
-  const route = location.pathname + location.search;
-  useEffect(() => {
-    const watching = here.current.pathname.startsWith('/watch/');
-    invoke<Snapshot>('party_status')
-      .then(({ status, load }) => {
-        if (status.role === 'host' && !watching) return invoke('party_leave');
-        if (status.role === 'guest' && watching && load) follow(load);
-      })
-      .catch(() => {});
-  }, [route, follow]);
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    listen('main-window-hidden', () => void invoke('party_leave').catch(() => {})).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-}
 
 export interface PartyEpisode {
   anilistId: number;
@@ -440,7 +342,7 @@ export function useWatchParty(
     const report = (paused: boolean, heartbeat = false) =>
       invoke('party_report', {
         paused,
-        positionMs: Math.round(media.currentTime * 1000),
+        positionMs: reportPositionMs(media.readyState, media.currentTime, st.tick.value),
         rate: media.playbackRate || 1,
         heartbeat,
       }).catch(() => {});

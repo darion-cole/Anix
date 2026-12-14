@@ -238,12 +238,23 @@ pub fn all_black(samples: &[[u8; 3]]) -> bool {
 #[derive(Debug, Default)]
 pub struct BlackWatch {
     since: Option<(f64, f64)>,
+    last_sample: Option<f64>,
     fired: bool,
 }
 
 pub const BLACK_SECONDS: f64 = 3.0;
+pub const BLACK_CHECK_EVERY: f64 = 0.5;
 
 impl BlackWatch {
+    /// True when a picture sample is due; `now` must come from one steady clock (not reset per sample).
+    pub fn sample_due(&mut self, now: f64) -> bool {
+        if self.last_sample.is_some_and(|last| now - last < BLACK_CHECK_EVERY) {
+            return false;
+        }
+        self.last_sample = Some(now);
+        true
+    }
+
     /// `now` in seconds of any clock, `time_pos` the playhead. True once, when to switch.
     pub fn observe(&mut self, now: f64, black: bool, time_pos: f64) -> bool {
         if self.fired {
@@ -264,6 +275,31 @@ impl BlackWatch {
             return true;
         }
         false
+    }
+}
+
+/// What the render layer calls: one steady clock (started once, never reset per sample) and
+/// the 0.5 s throttle in front of [`BlackWatch`].
+#[derive(Debug)]
+pub struct BlackSampler {
+    start: std::time::Instant,
+    watch: BlackWatch,
+}
+
+impl BlackSampler {
+    pub fn new(start: std::time::Instant) -> Self {
+        Self { start, watch: BlackWatch::default() }
+    }
+
+    /// Seconds on the steady clock when a picture sample is due at `at`, else `None`.
+    pub fn due(&mut self, at: std::time::Instant) -> Option<f64> {
+        let now = at.saturating_duration_since(self.start).as_secs_f64();
+        self.watch.sample_due(now).then_some(now)
+    }
+
+    /// See [`BlackWatch::observe`]; `now` is what [`Self::due`] returned.
+    pub fn observe(&mut self, now: f64, black: bool, time_pos: f64) -> bool {
+        self.watch.observe(now, black, time_pos)
     }
 }
 

@@ -11,10 +11,13 @@ pub mod page_crash;
 pub mod process;
 pub mod random;
 pub mod safe_mode;
+pub mod second_launch;
 pub mod session_marker;
 pub mod tray;
 pub mod url_handler;
+pub mod webview_privacy;
 
+use crate::profile;
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -57,7 +60,7 @@ pub fn restart(app: &AppHandle) -> ! {
     session_marker::end_current();
     if on_ui_main_thread() {
         app.cleanup_before_exit();
-        tauri::process::restart(&clean_env(app));
+        restart_now(app);
     }
     RESTART_ASKED.store(true, Ordering::SeqCst);
     // Tauri's own restart (with the old arguments) is only the fallback when the exit request
@@ -123,8 +126,15 @@ pub fn sighup_ignored() -> bool {
 pub fn restart_if_asked(app: &AppHandle) {
     if RESTART_ASKED.load(Ordering::SeqCst) {
         app.cleanup_before_exit();
-        tauri::process::restart(&clean_env(app));
+        restart_now(app);
     }
+}
+
+/// Starts the new Anix and exits. The single-instance name is given up first: the new process
+/// asks the session bus whether another Anix runs (see second_launch.rs) and must not see this one.
+fn restart_now(app: &AppHandle) -> ! {
+    tauri_plugin_single_instance::destroy(app);
+    tauri::process::restart(&clean_env(app))
 }
 
 fn clean_env(app: &AppHandle) -> tauri::Env {
@@ -170,10 +180,33 @@ pub fn is_flatpak() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
 
+/// With a profile the login-session hooks stay untouched: the log line, and the notice text when
+/// the settings asked for one of them. `None` without a profile.
+pub fn profile_gate(profile: Option<&std::path::Path>, settings: &SystemSettings) -> Option<(String, Option<String>)> {
+    let why = profile::refusal(profile)?;
+    let asked = settings.start_with_desktop || settings.background_alerts;
+    Some((
+        format!("Session hooks are off: {}", why),
+        asked.then(|| format!("Start at login and alerts while Anix is closed stay off. {}", why)),
+    ))
+}
+
 /// Applies the settings: creates or removes the tray icon and writes or removes the
 /// autostart entry. The entry is only written while the tray is on, since it starts hidden.
 pub fn apply(app: &tauri::AppHandle, settings: SystemSettings) {
     tray::set_enabled(app, settings.minimize_to_tray);
+    if let Some((why, notice)) = profile_gate(profile::active().as_deref(), &settings) {
+        tracing::warn!("{}", why);
+        if let Some(text) = notice {
+            if let Some(state) = app.try_state::<crate::state::AppState>() {
+                let pool = state.pool.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::notices::push(&pool, crate::notices::SYSTEM, "Profile in use", &text, None).await;
+                });
+            }
+        }
+        return;
+    }
     if is_flatpak() {
         return;
     }

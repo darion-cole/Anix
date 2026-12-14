@@ -12,7 +12,7 @@ use crate::state::AppState;
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
@@ -89,6 +89,33 @@ fn guarded_stream_url(raw: &str) -> Result<String, String> {
     let url = validate_stream_url(raw)?;
     check_download_url(&reqwest::Url::parse(&url).map_err(|e| format!("Invalid stream URL: {}", e))?)?;
     Ok(url)
+}
+
+/// `guarded_stream_url`, and under a user proxy (which resolves names itself) every host name in
+/// `raws` is resolved here first and refused when it points at a private address. A host is
+/// resolved once however many URLs name it.
+async fn resolved_stream_urls(raws: Vec<String>) -> Result<Vec<String>, String> {
+    let mut urls = Vec::new();
+    let mut resolved: Vec<(String, u16)> = Vec::new();
+    for raw in raws {
+        let url = guarded_stream_url(&raw)?;
+        let parsed = reqwest::Url::parse(&url).map_err(|e| format!("Invalid stream URL: {}", e))?;
+        let allowed = lock(&PRIVATE_ORIGINS_ALLOWED).contains(&parsed.origin().ascii_serialization());
+        let host = (parsed.host_str().unwrap_or_default().to_string(), parsed.port_or_known_default().unwrap_or(0));
+        if !allowed && !resolved.contains(&host) {
+            crate::clients::net_guard::check_proxied_target(&parsed)
+                .await
+                .map_err(|e| format!("Download refused: {}", e))?;
+            resolved.push(host);
+        }
+        urls.push(url);
+    }
+    Ok(urls)
+}
+
+/// `resolved_stream_urls` for one URL.
+async fn resolved_stream_url(raw: &str) -> Result<String, String> {
+    Ok(resolved_stream_urls(vec![raw.to_string()]).await?.remove(0))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -440,14 +467,25 @@ pub fn work_file_path(dir: &Path, record: &DownloadRecord, role: &str) -> PathBu
 /// downloads tagged `keep` (see [`work_tag`]). The HLS segment folder is the only directory
 /// removed. Returns how many entries were removed. Only call it while no download is running.
 pub fn remove_stale_part_files(dir: &Path, keep: &[String]) -> usize {
-    stale_part_files(dir, keep, 0, None)
+    stale_part_files(dir, keep, &[], 0, None)
+}
+
+/// [`remove_stale_part_files`] that also keeps the files of the rows in `owned` (`(work tag,
+/// owner token)`), asking at the moment each file would go whether its owner still lives.
+pub fn remove_stale_part_files_owned(dir: &Path, keep: &[String], owned: &[(String, String)]) -> usize {
+    stale_part_files(dir, keep, owned, 0, None)
+}
+
+/// `(work tag, owner token)` of every download a command-line run owns.
+pub async fn owned_work_tags(pool: &SqlitePool) -> Result<Vec<(String, String)>, AppError> {
+    Ok(db::list_download_owners(pool).await?.into_iter().map(|(id, owner)| (work_tag(&id), owner)).collect())
 }
 
 /// How many folders below the download folder hold working files: `<title>/Episode NN`.
 const WORK_DEPTH: u32 = 2;
 
 /// `skip` is a folder left alone with everything in it (the current download folder).
-fn stale_part_files(dir: &Path, keep: &[String], depth: u32, skip: Option<&Path>) -> usize {
+fn stale_part_files(dir: &Path, keep: &[String], owned: &[(String, String)], depth: u32, skip: Option<&Path>) -> usize {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return 0,
@@ -456,7 +494,8 @@ fn stale_part_files(dir: &Path, keep: &[String], depth: u32, skip: Option<&Path>
     // A big direct file also keeps its part files (`….download.p<N>.anix-part`, see
     // `engine::part_path`), which hold its bytes until they are joined at the end.
     let kept = |name: &str| {
-        keep.iter().any(|tag| {
+        let live = owned.iter().filter(|(_, owner)| owner_is_alive(owner)).map(|(tag, _)| tag);
+        keep.iter().chain(live).any(|tag| {
             RESUME_ROLES.iter().any(|role| {
                 let file = format!(".{}.{}", tag, role);
                 name.ends_with(&format!("{}{}", file, PART_SUFFIX))
@@ -477,7 +516,7 @@ fn stale_part_files(dir: &Path, keep: &[String], depth: u32, skip: Option<&Path>
             continue;
         }
         if !is_part && is_dir && depth < WORK_DEPTH {
-            let inner = stale_part_files(&entry.path(), keep, depth + 1, skip);
+            let inner = stale_part_files(&entry.path(), keep, owned, depth + 1, skip);
             if inner > 0 {
                 // A folder the clean-up emptied (a cancelled new download) goes too.
                 let _ = std::fs::remove_dir(entry.path());
@@ -536,7 +575,7 @@ pub fn remove_part_files_in_old_dirs(list: &Path, current: &Path) -> usize {
             continue;
         }
         if dir.is_dir() {
-            removed += stale_part_files(dir, &[], 0, Some(current));
+            removed += stale_part_files(dir, &[], &[], 0, Some(current));
         } else {
             still.push(line);
         }
@@ -950,7 +989,9 @@ impl std::fmt::Display for FfmpegError {
 
 fn ffmpeg_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::from(sanitized_command("ffmpeg"));
-    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    // Its own process group, so a Ctrl+C in the terminal reaches only the process that started it,
+    // which then stops ffmpeg itself.
+    cmd.stdin(Stdio::null()).kill_on_drop(true).process_group(0);
     // kill_on_drop does not run when the app exits; the kernel then ends ffmpeg instead
     // of leaving it writing a download nobody will finish.
     #[cfg(target_os = "linux")]
@@ -1378,7 +1419,7 @@ async fn fetch_subtitles(
     let mut fetched = Vec::new();
     for (idx, sub) in subtitles.iter().enumerate() {
         let body = async {
-            let url = guarded_stream_url(&sub.url)?;
+            let url = resolved_stream_url(&sub.url).await?;
             let res = apply_headers(client.get(&url), headers)
                 .send()
                 .await
@@ -1474,7 +1515,7 @@ async fn hls_duration(url: &str, headers: &RequestHeaders) -> Option<f64> {
     let mut current = url.to_string();
     let client = stream_client().ok()?;
     for _ in 0..3 {
-        let target = guarded_stream_url(&current).ok()?;
+        let target = resolved_stream_url(&current).await.ok()?;
         let response = apply_headers(client.get(&target), headers)
             .timeout(Duration::from_secs(30))
             .send()
@@ -1710,7 +1751,7 @@ async fn fetch_hls_plan(url: &str, headers: &RequestHeaders, quality: &str) -> R
     let mut current = url.to_string();
     let mut height = 0;
     for _ in 0..3 {
-        let target = guarded_stream_url(&current)?;
+        let target = resolved_stream_url(&current).await?;
         let Some((final_url, text)) = get_playlist(&client, &target, headers).await? else { return Ok(None) };
         if text.contains("#EXT-X-STREAM-INF") {
             let Some((variant, picked)) = hls_variant_pick(&text, &final_url, quality_height(quality)) else { return Ok(None) };
@@ -1776,14 +1817,14 @@ fn renewal(source: SourceFn, quality: String, saved: String) -> engine::RenewFn 
         let (source, quality, saved) = (source.clone(), quality.clone(), saved.clone());
         Box::pin(async move {
             let fresh = source().await?;
-            let url = guarded_stream_url(&fresh.url)?;
+            let url = resolved_stream_url(&fresh.url).await?;
             let (plan, _) = fetch_hls_plan(&url, &request_headers(&fresh), &quality)
                 .await?
                 .ok_or_else(|| "the new stream could not be read".to_string())?;
             if !same_hls_shape(&saved, &plan.playlist) {
                 return Err("the new stream does not have the same segments or keys".to_string());
             }
-            plan.files.iter().map(|(url, _)| guarded_stream_url(url)).collect()
+            resolved_stream_urls(plan.files.iter().map(|(url, _)| url.clone()).collect()).await
         })
     })
 }
@@ -1822,10 +1863,7 @@ async fn download_hls_files(
     }
 
     let client = stream_client()?;
-    let mut urls = Vec::with_capacity(plan.files.len());
-    for (url, _) in &plan.files {
-        urls.push(guarded_stream_url(url)?);
-    }
+    let urls = resolved_stream_urls(plan.files.iter().map(|(url, _)| url.clone()).collect()).await?;
     let paths: Vec<PathBuf> = plan.files.iter().map(|(_, name)| folder.join(name)).collect();
     let renew = job.renew.clone().map(|source| renewal(source, job.record.quality.clone(), plan.playlist.clone()));
     let options = engine::SegmentOptions {
@@ -2231,7 +2269,7 @@ where
     S: Future<Output = Result<DownloadSource, String>>,
 {
     let source = source.await?;
-    let url = guarded_stream_url(&source.url)?;
+    let url = resolved_stream_url(&source.url).await?;
 
     let chosen = select_subtitles(&source.subtitles, source.subtitle_languages.as_deref());
     let (audio, sub) = download_languages(
@@ -2357,6 +2395,9 @@ where
         Some(Err(message)) if keeps_partial_files_after(message) => {
             work.remove_where(|path| !is_resume_file(path)).await
         }
+        // A command-line run that is stopped keeps what it fetched, so `downloads retry` or Try again
+        // can continue it. The app's next start-up clean-up deletes the files of FAILED rows.
+        None if KEEP_ON_CANCEL.load(Ordering::SeqCst) => work.remove_where(|path| !is_resume_file(path)).await,
         _ => work.remove_all().await,
     }
     work.prune_folders();
@@ -2484,6 +2525,21 @@ struct ActiveDownload {
 
 static ACTIVE: Lazy<Mutex<HashMap<String, ActiveDownload>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static QUEUE_WAKE: Lazy<Notify> = Lazy::new(Notify::new);
+/// Set by a command-line run that is stopping: cancelled jobs keep their resumable files until
+/// the app next starts (its clean-up removes the files of FAILED rows).
+static KEEP_ON_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Lets a test undo [`KEEP_ON_CANCEL`] so it cannot reach later tests of the same binary.
+#[doc(hidden)]
+pub fn reset_keep_on_cancel_for_tests() {
+    KEEP_ON_CANCEL.store(false, Ordering::SeqCst);
+}
+
+/// The ffmpeg command as downloads start it, for a test of its process group.
+#[doc(hidden)]
+pub fn ffmpeg_command_for_tests() -> tokio::process::Command {
+    ffmpeg_command()
+}
 static QUEUE_STARTED: AtomicBool = AtomicBool::new(false);
 static RECONCILED: AtomicBool = AtomicBool::new(false);
 
@@ -2623,12 +2679,16 @@ pub async fn reconcile_on_startup(pool: &SqlitePool) -> Result<(), AppError> {
         return Ok(());
     }
 
+    // A command-line run that died leaves its rows to the app; a live one keeps them.
+    release_dead_owners(pool).await?;
     let requeued = db::reconcile_stale_downloads(pool).await?;
     if requeued > 0 {
         info!("Re-queued {} download(s) interrupted by the previous exit", requeued);
     }
 
-    // Queued rows keep what they had fetched, so they resume instead of starting over.
+    // Queued rows keep what they had fetched, so they resume instead of starting over; so do the
+    // rows a live command-line run is working on.
+    let owned = owned_work_tags(pool).await?;
     let keep: Vec<String> = db::get_all_downloads(pool)
         .await?
         .iter()
@@ -2639,7 +2699,7 @@ pub async fn reconcile_on_startup(pool: &SqlitePool) -> Result<(), AppError> {
         let dir = get_download_dir()?;
         // Folders the user has moved downloads away from keep no partials either.
         let old = db::get_app_dir().map(|app| remove_part_files_in_old_dirs(&app.join(WORK_DIRS_FILE), &dir));
-        Ok::<_, AppError>(remove_stale_part_files(&dir, &keep) + old.unwrap_or(0))
+        Ok::<_, AppError>(remove_stale_part_files_owned(&dir, &keep, &owned) + old.unwrap_or(0))
     })
     .await
         .map_err(|e| AppError::Other(e.to_string()))??;
@@ -2698,6 +2758,10 @@ async fn run_queue(pool: SqlitePool, lookup: LookupFn, place: Place, allowed: fn
             return;
         };
 
+        // A command-line run that died while this app runs: its rows are the queue's again.
+        if let Err(e) = release_dead_owners(&pool).await {
+            warn!("Could not check for downloads left by a command-line run: {}", e);
+        }
         match db::claim_next_queued_download(&pool).await {
             Ok(Some(record)) => start_try(pool.clone(), record, &lookup, place.clone(), permit),
             Ok(None) => {
@@ -2718,6 +2782,191 @@ async fn run_queue(pool: SqlitePool, lookup: LookupFn, place: Place, allowed: fn
 #[doc(hidden)]
 pub fn spawn_queue_under(pool: SqlitePool, lookup: LookupFn, root: PathBuf) {
     tokio::spawn(run_queue(pool, lookup, Place::Under(root), || MAX_QUEUE_DOWNLOADS));
+}
+
+// ---------------------------------------------------------------------------------------
+// Rows run by `anix --cli`
+// ---------------------------------------------------------------------------------------
+
+/// Where the owner lock files live: in the data folder, which every Anix process of the user
+/// shares (a Flatpak run has its own process ids, so `/proc` cannot tell who is alive).
+fn owners_dir() -> Option<PathBuf> {
+    db::get_app_dir().ok().map(|dir| dir.join("downloads").join("owners"))
+}
+
+/// An owner token is 32 lowercase hex digits; anything else (an older `pid:start` value) names
+/// no lock file and counts as a dead owner.
+fn is_owner_token(owner: &str) -> bool {
+    owner.len() == 32 && owner.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn owner_lock_path(token: &str) -> Option<PathBuf> {
+    is_owner_token(token).then(|| owners_dir().map(|dir| dir.join(format!("{}.lock", token)))).flatten()
+}
+
+/// What a command-line run holds for as long as it owns download rows: an exclusive `flock` on
+/// `<data>/downloads/owners/<token>.lock`. The token is the rows' owner value. The lock goes
+/// with the process, however it ends, and the file is removed when this is dropped.
+#[derive(Debug)]
+pub struct OwnerLock {
+    token: String,
+    path: PathBuf,
+    _lock: crate::system::background::Lock,
+}
+
+impl OwnerLock {
+    pub fn acquire() -> std::io::Result<Self> {
+        let dir = owners_dir().ok_or_else(|| std::io::Error::other("no data folder"))?;
+        std::fs::create_dir_all(&dir)?;
+        let token = crate::system::random::hex(16)?;
+        let path = dir.join(format!("{}.lock", token));
+        let lock = crate::system::background::try_lock(&path)?.ok_or_else(|| std::io::Error::other("a new owner lock was already held"))?;
+        // For display only (the pid may belong to another namespace).
+        let _ = std::fs::write(&path, std::process::id().to_string());
+        Ok(Self { token, path, _lock: lock })
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether the run an owner token names still lives: its lock file exists and cannot be taken.
+/// A missing file, or one nobody holds, means it is gone; a leftover file is removed.
+pub fn owner_is_alive(owner: &str) -> bool {
+    let Some(path) = owner_lock_path(owner) else { return false };
+    if !path.exists() {
+        return false;
+    }
+    if crate::system::background::is_held(&path) {
+        return true;
+    }
+    let _ = std::fs::remove_file(&path);
+    false
+}
+
+/// The pid a live owner wrote into its lock file, for messages.
+pub fn owner_pid(owner: &str) -> Option<u32> {
+    std::fs::read_to_string(owner_lock_path(owner)?).ok()?.trim().parse().ok()
+}
+
+/// Gives the rows of owners that no longer run back to the app's queue. Returns how many owners
+/// were gone.
+pub async fn release_dead_owners(pool: &SqlitePool) -> Result<usize, AppError> {
+    let mut owners: Vec<String> = db::list_download_owners(pool).await?.into_iter().map(|(_, owner)| owner).collect();
+    owners.sort();
+    owners.dedup();
+    let mut gone = 0;
+    for owner in owners.iter().filter(|o| !owner_is_alive(o)) {
+        let queued = db::release_dead_owner(pool, owner).await?;
+        info!("The command-line run {} is gone; {} of its downloads are queued again", owner, queued);
+        gone += 1;
+    }
+    remove_orphan_owner_locks(&owners_in_use(pool).await?);
+    Ok(gone)
+}
+
+/// A lock file younger than this may belong to a run that is just starting.
+const ORPHAN_LOCK_MIN_AGE_S: u64 = 60;
+
+async fn owners_in_use(pool: &SqlitePool) -> Result<HashSet<String>, AppError> {
+    Ok(db::list_download_owners(pool).await?.into_iter().map(|(_, owner)| owner).collect())
+}
+
+/// Removes `owners/*.lock` files that no row names and nobody holds (a run killed before it
+/// queued anything leaves one).
+fn remove_orphan_owner_locks(in_use: &HashSet<String>) {
+    let Some(dir) = owners_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let token = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= Duration::from_secs(ORPHAN_LOCK_MIN_AGE_S));
+        if path.extension().is_some_and(|e| e == "lock") && is_owner_token(&token) && !in_use.contains(&token) && old_enough && !crate::system::background::is_held(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Finds streams for the rows the app would: the app's extensions, searched by the catalogue's
+/// romaji title and MyAnimeList id.
+pub fn lookup_from_state(state: Arc<AppState>) -> LookupFn {
+    Arc::new(move |record, ask| {
+        let state = state.clone();
+        Box::pin(async move {
+            let (mal_id, romaji) = lookup_search_keys(&state, record.anilist_id).await;
+            let title = romaji.or_else(|| Some(record.series_title.clone()).filter(|t| !t.trim().is_empty()));
+            ask_manager(&state.provider_manager, &record, mal_id, title, &ask).await
+        })
+    })
+}
+
+/// Runs the rows `owner` owns, `parallel` at a time (at most the app's own limit), with the same
+/// queue code as the app: sources, tries, naming and files. Returns when none is queued or
+/// running, or when `stop` turns true; then the running ones are cancelled (ffmpeg gone, resumable
+/// working files kept) and the rows are left for the caller to release. `root` replaces the
+/// configured download folder (tests).
+pub async fn run_owned_queue(
+    pool: SqlitePool,
+    lookup: LookupFn,
+    root: Option<PathBuf>,
+    owner: String,
+    parallel: usize,
+    mut stop: watch::Receiver<bool>,
+) {
+    let place = root.map_or(Place::Default, Place::Under);
+    let slots = Arc::new(Semaphore::new(parallel.clamp(1, MAX_QUEUE_DOWNLOADS)));
+    while !*stop.borrow() {
+        match db::count_open_owned_downloads(&pool, &owner).await {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => {
+                warn!("The download queue could not count its rows: {}", e);
+                return;
+            }
+        }
+        let permit = tokio::select! {
+            permit = slots.clone().acquire_owned() => match permit { Ok(p) => p, Err(_) => return },
+            _ = stop.changed() => continue,
+        };
+        match db::claim_next_queued_owned(&pool, &owner).await {
+            Ok(Some(record)) => start_try(pool.clone(), record, &lookup, place.clone(), permit),
+            other => {
+                if let Err(e) = other {
+                    warn!("The download queue could not read the next row: {}", e);
+                }
+                drop(permit);
+                tokio::select! {
+                    _ = QUEUE_WAKE.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = stop.changed() => {}
+                }
+            }
+        }
+    }
+    KEEP_ON_CANCEL.store(true, Ordering::SeqCst);
+    let ids: Vec<String> = db::list_download_owners(&pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, o)| *o == owner)
+        .map(|(id, _)| id)
+        .collect();
+    for id in ids {
+        cancel_download(&id).await;
+        forget_queued_source(&id);
+    }
 }
 
 /// Starts the next try of a claimed row: the stream the player picked on a first try, else one

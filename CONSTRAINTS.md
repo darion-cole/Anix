@@ -1,7 +1,8 @@
 # CONSTRAINTS.md
 
 The quality bar for Anix. Read it before you write code. A change that cannot meet it is fixed, not let through
-by editing this file. `npm run floor` (`scripts/floor-guard.mjs`) checks the diff against it and runs in CI.
+by editing this file. `npm run floor` (`scripts/floor-guard.mjs`) checks the diff against it and runs in CI;
+after a build (`npm run build`) it also fails a main JS chunk larger than the number below.
 
 ## Floor (blocking)
 
@@ -28,7 +29,7 @@ number here in the same change. The guard reads the limit, not the `(measured �
 
 | Metric | Today | Direction |
 |---|---|---|
-| Main JS chunk (`dist/assets/index-*.js`) | 570043 bytes, must not grow (screens other than Home load on first visit, 2026-11-01) | down |
+| Main JS chunk (`dist/assets/index-*.js`) | 565000 bytes, must not grow (screens other than Home load on first visit, 2026-11-01) | down |
 | Shell ready after launch, web player | at most 3.0 s (measured 2.4–2.6 s) | down |
 | Idle CPU on Home, web player | at most 1 % (measured 5.3–6.4 % in front while the banner turns, was 9–12 %; 0 % in the background or with Fewer effects), must fall | down |
 | Idle CPU on Home, embedded mpv | at most 6 % (measured 4.1 % in front, was 7–15 %; 0 % in the background or with Fewer effects), must fall | down |
@@ -52,3 +53,5 @@ compare medians of three runs.
 | Id | Date | Rule | Reason | Owner |
 |---|---|---|---|---|
 | E1 | 2026-11-01 | assertion-removed | Dead code removed in 1.4 took one assert each with it: `clear_match` (no caller) in local_library_tests, the `SourcesUnavailable` error (now the plain APP-ERR case, still asserted in the table) in unit_tests, and the test-only `decode_text` wrapper in web_session_tests (charset lookup still asserted; decoding checked end to end in plugin_verification_tests `/guarded/latin`). | maintainer |
+| E2 | 2026-12-11 | test-made-easier | One `#[ignore = "needs a display"]` test in cli_dev_app_tests drives the real app window through WebKitWebDriver (`dev app start/go/eval/invoke/shot/stop`); CI has no display. Run by hand before a release; checked on a real screen on 2026-12-11. | maintainer |
+| E3 | 2026-12-13 | dependency-audit | `cargo audit --ignore RUSTSEC-2026-0620` (audit.yml): curve25519-dalek 4.1.3, used only by `spake2` 0.4.0 for the watch party's join code. The flaw is in the AVX-512 backend, which 4.1.3 compiles only with a nightly compiler (`cfg(nightly)` from its build script); every Anix build uses stable Rust, so the code is not in Anix. The only fix is spake2 0.5.0-pre.0 with release-candidate crypto crates. Drop this row when a stable spake2 uses curve25519-dalek ≥ 5.1.0. | owner |

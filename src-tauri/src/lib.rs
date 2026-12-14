@@ -10,7 +10,9 @@ pub mod db;
 pub mod diagnostics;
 pub mod downloads;
 pub mod embedded_mpv;
+pub mod cli;
 pub mod error;
+pub mod headless;
 pub mod i18n;
 pub mod image_cache;
 pub mod local_library;
@@ -24,6 +26,7 @@ pub mod notifier;
 pub mod offline;
 pub mod party;
 pub mod plugins;
+pub mod profile;
 pub mod providers;
 pub mod release_check;
 pub mod release_parser;
@@ -31,6 +34,7 @@ pub mod reminders;
 pub mod screenshots;
 pub mod state;
 pub mod stream_proxy;
+pub mod thumbnails;
 pub mod system;
 pub mod web_session;
 
@@ -51,7 +55,8 @@ pub(crate) fn init_logging() {
     // report it with `eprintln!`, which panics when stderr is gone.
     let builder = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).log_internal_errors(false);
 
-    if cfg!(debug_assertions) {
+    // A profile keeps a log file in dev builds too, so `dev log` has something to read.
+    if cfg!(debug_assertions) && profile::active().is_none() {
         let _ = builder.with_writer(std::io::stderr).try_init();
         return;
     }
@@ -102,19 +107,31 @@ pub fn run() {
     init_logging();
     migrated.log();
     // Before the window is built, so a start that crashes while building it is counted too.
-    let unclean = db::get_app_dir().map(|dir| system::session_marker::begin(&dir)).unwrap_or(0);
+    // A second launch hands over and exits; it leaves the running Anix's marker alone (in a Flatpak
+    // both have the same pid, so the marker's pid check cannot tell them apart).
+    let unclean = if system::second_launch::this_start() {
+        0
+    } else {
+        db::get_app_dir().map(|dir| system::session_marker::begin(&dir)).unwrap_or(0)
+    };
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Not with a profile: a test launch would hand its arguments to the owner's running Anix.
+    if profile::single_instance(profile::active().as_deref()) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // A second launch (for example from an anix:// link) brings the running window
             // forward, also when it is hidden in the tray.
             system::tray::show_main_window(app);
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .manage(commands::party::PartyState::default())
         .setup(move |app| {
             web_session::init(app.handle().clone());
+            // Whatever happens below, the main window exists: deny its camera and microphone.
+            system::webview_privacy::apply_to_label(app.handle(), "main");
             match tauri::async_runtime::block_on(db::init_db()) {
                 Ok(pool) => {
                     match tauri::async_runtime::block_on(migration::repoint_download_paths(&pool, &bases)) {
@@ -214,6 +231,8 @@ pub fn run() {
             commands::get_episode_sources,
             commands::get_site_verification_status,
             commands::open_site_verification,
+            commands::prepare_extension_verification,
+            commands::open_extension_verification,
             commands::get_skip_times,
             commands::get_filler_episodes,
             commands::fetch_mal_anime_synopsis,
@@ -255,6 +274,7 @@ pub fn run() {
             commands::sync_list_statuses,
             // Notification centre
             commands::list_notices,
+            commands::list_bell_progress,
             commands::get_unread_notice_count,
             commands::mark_notices_read,
             commands::clear_notices,
@@ -326,6 +346,7 @@ pub fn run() {
             commands::remove_local_file,
             commands::unlink_local_media,
             commands::get_local_episode_source,
+            thumbnails::seek_thumbnails,
             // Library › Local files (series matched to AniList)
             commands::scan_local_library,
             commands::match_local_series,

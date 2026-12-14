@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useNavigate, useParams } from 'react-router';
 import { PlayerPlaylistDrawer } from '../components/PlayerPlaylistDrawer';
 import { ServerSelectDialog } from '../components/ServerSelectDialog';
 import { PlayerFeedback } from '../components/player/PlayerFeedback';
@@ -11,13 +12,20 @@ import { PlayerStatus } from '../components/player/PlayerStatus';
 import type { PlayerStatusAction, ProviderChip } from '../components/player/PlayerStatus';
 import { PlayerTopBar } from '../components/player/PlayerTopBar';
 import { VideoPlayer } from '../components/player/VideoPlayer';
+import { CornerFrame } from '../components/player/CornerFrame';
+import { dockPlayer, playerNode } from '../components/player/PlayerHost';
+import type { PlayerHostLink } from '../components/player/PlayerHost';
+import { ErrorBoundary } from '../components/ErrorBoundary';
+import type { DockSession } from '../lib/playerDock';
 import { useEmbeddedMpvStatus } from '../hooks/useEmbeddedMpv';
 import { noPluginsDetail, noPluginsTitle } from '../components/NoPluginsNotice';
 import { sameEpisode } from '../components/player/format';
 import { errorMessage, localizeError, rawErrorMessage } from '../components/ui/ErrorState';
 import { useAnimeDetails } from '../hooks/useAniList';
 import { useFullscreen } from '../hooks/useFullscreen';
+import { previousPath } from '../hooks/useNavHistory';
 import { playerContainerClass } from '../lib/playerContainer';
+import { isFinaleEpisode } from '../lib/finale';
 import { useMiniPlayerSession } from '../hooks/useMiniPlayer';
 import { useQueryClient } from '@tanstack/react-query';
 import { episodeSourcesQuery, useAnimeCatalogEpisodes, useEpisodes, useEpisodeSources } from '../hooks/useProviders';
@@ -25,10 +33,11 @@ import { useFranchiseOrder } from '../hooks/useFranchise';
 import { useEpisodeProgressList, useWatchedEpisodes } from '../hooks/useLibrary';
 import { useSiteVerification } from '../hooks/useSiteVerification';
 import { PLUGIN_SETTINGS_PATH, useStreamingProviders } from '../hooks/usePlugins';
-import { AUTO_PROVIDER, DEFAULT_SETTINGS, useFunMode, useMemeLevel, useSettings } from '../hooks/useSettings';
+import { AUTO_PROVIDER, DEFAULT_SETTINGS, useFunMode, useMemeLevel, usePlayful, useSettings } from '../hooks/useSettings';
 import { watchPath } from '../hooks/watchProgress';
 import { useStreamProxyBase } from '../lib/streamProxy';
 import { describeStream, sourceLabel } from '../lib/languages';
+import { retryStillWanted, type RetryPlace, type SeenSubtitles } from '../lib/serverGroups';
 import { splitPlayFailure } from '../lib/playFailure';
 import { playsFromFile } from '../lib/playSource';
 import { episodeExists, parseAnimeId } from '../lib/routes';
@@ -52,7 +61,9 @@ import { askStillWatching, afterAutoAdvance } from '../lib/stillWatching';
 import { fallbackSecondsFor, resolveSkipModes } from '../lib/skipMode';
 import { sequelEntry } from '../lib/upNext';
 import type { OrderDetails } from '../lib/watchOrder';
-import type { AnimeDetails, CustomPlaylistItem, EpisodeItem } from '../types';
+import type { AnimeDetails, CustomPlaylistItem, EpisodeItem, SourcesResult } from '../types';
+import { canBack, leavesByGoingBack } from '../lib/tabs';
+import { goBack, useTabsStore } from '../stores/tabsStore';
 
 type Category = 'sub' | 'dub';
 
@@ -135,13 +146,15 @@ const SequelProbe: React.FC<{ anilistId: number; details: AnimeDetails; onFound:
   return null;
 };
 
+/**
+ * The Watch screen. The player itself is kept by `PlayerHost` in the app shell and moved into this
+ * box, so it can go on playing in a corner when the screen goes (#12).
+ */
 export const Watch: React.FC = () => {
   const { id, episodeNum } = useParams<{ id: string; episodeNum: string }>();
   const navigate = useNavigate();
-  const anilistId = parseAnimeId(id);
-  const episodeNumber = parseEpisodeNumber(episodeNum);
 
-  if (anilistId === null || episodeNumber === null) {
+  if (parseAnimeId(id) === null || parseEpisodeNumber(episodeNum) === null) {
     return (
       <div className="dark-scope relative h-full w-full overflow-hidden bg-black">
         <PlayerStatus
@@ -154,12 +167,73 @@ export const Watch: React.FC = () => {
     );
   }
 
-  return <WatchSession anilistId={anilistId} episodeNumber={episodeNumber} />;
+  return <div ref={dockPlayer} className="h-full w-full" />;
+};
+
+interface PlayerSessionProps {
+  session: DockSession;
+  playing: boolean;
+  link: PlayerHostLink;
+  onTogglePlay: () => void;
+  onExpand: () => void;
+}
+
+/**
+ * The session `PlayerHost` keeps: rendered into the host element, which sits in the Watch
+ * screen's box or, in the corner, in the corner frame's. In the corner the player is inert: the
+ * frame's own buttons play, pause, close and expand it, and the player's keys stand down.
+ */
+export const PlayerSession: React.FC<PlayerSessionProps> = ({ session, playing, link, onTogglePlay, onExpand }) => {
+  const [pathname, query = ''] = session.path.split('?');
+  const [, , id, episodeNum] = pathname.split('/');
+  const anilistId = parseAnimeId(id);
+  const episodeNumber = parseEpisodeNumber(episodeNum);
+  const playful = usePlayful();
+  const details = useAnimeDetails(anilistId).data;
+  const node = playerNode();
+  useLayoutEffect(() => {
+    node.toggleAttribute('inert', link.corner);
+  }, [node, link.corner]);
+
+  if (anilistId === null || episodeNumber === null) return null;
+  const title = details?.title?.english || details?.title?.userPreferred || details?.title?.romaji || '';
+  return (
+    <>
+      {createPortal(
+        <ErrorBoundary resetKey={pathname} playful={playful}>
+          <WatchSession
+            key={session.generation}
+            anilistId={anilistId}
+            episodeNumber={episodeNumber}
+            pathname={pathname}
+            search={query}
+            link={link}
+          />
+        </ErrorBoundary>,
+        node
+      )}
+      {link.corner && (
+        <CornerFrame
+          playing={playing}
+          title={title ? t('videoPlayer.titleWithEpisode', { title, number: episodeNumber }) : t('common.episodeNumber', { number: episodeNumber })}
+          onTogglePlay={onTogglePlay}
+          onClose={link.close}
+          onExpand={onExpand}
+        >
+          <div ref={dockPlayer} className="h-full w-full" />
+        </CornerFrame>
+      )}
+    </>
+  );
 };
 
 interface WatchSessionProps {
   anilistId: number;
   episodeNumber: number;
+  /** The session's own place (the router's while docked; the corner keeps its own). */
+  pathname: string;
+  search: string;
+  link: PlayerHostLink;
 }
 
 /**
@@ -167,9 +241,20 @@ interface WatchSessionProps {
  * resolving it, moving between episodes, and the dialogs. The element rendered here is the
  * one shown fullscreen, so it outlives the per-episode `VideoPlayer` inside it.
  */
-const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber }) => {
+const WatchSession: React.FC<WatchSessionProps> = React.memo(function WatchSession({ anilistId, episodeNumber, pathname, search, link }) {
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const corner = link.corner;
+  // Moves within the session go through the host: the tab follows while docked, only the corner otherwise.
+  const hostNavigate = link.navigate;
+  const closeSession = link.close;
+  const searchParams = useMemo(() => new URLSearchParams(search), [search]);
+  const setSearchParams = useCallback(
+    (update: (prev: URLSearchParams) => URLSearchParams) => {
+      const params = update(new URLSearchParams(search)).toString();
+      hostNavigate(params ? `${pathname}?${params}` : pathname);
+    },
+    [hostNavigate, pathname, search]
+  );
 
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const { isFullscreen, toggle: toggleFullscreen } = useFullscreen(container);
@@ -181,6 +266,15 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
 
   const [serversOpen, setServersOpen] = useState(false);
   const [episodesOpen, setEpisodesOpen] = useState(false);
+  // The corner shows only the video: no dialog or drawer of the screen, no fullscreen.
+  const fullscreenNow = useRef(isFullscreen);
+  fullscreenNow.current = isFullscreen;
+  useEffect(() => {
+    if (!corner) return;
+    setServersOpen(false);
+    setEpisodesOpen(false);
+    if (fullscreenNow.current) toggleFullscreen();
+  }, [corner, toggleFullscreen]);
 
   const settingsQuery = useSettings();
   // The Flatpak cannot start mpv or VLC, so "External player" plays here instead.
@@ -379,6 +473,26 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
   const seenStreams = useRef<Record<string, string>>({});
   const servingDescription = servingProvider && !localRequested ? describeStream(sources, category) : null;
   if (servingProvider && servingDescription) seenStreams.current[`${servingProvider}:${category}`] = servingDescription;
+  // Whether it came with subtitles (files, or tracks of the stream's own the player found), for
+  // the server list's burned-in / soft groups.
+  const seenSubtitles = useRef<Record<string, SeenSubtitles>>({});
+  const withOwnTracks = useRef(new Set<string>());
+  const servingKey = servingProvider && sources && !localRequested ? `${servingProvider}:${category}` : null;
+  if (servingKey && sources) {
+    seenSubtitles.current[servingKey] = {
+      tracks: sources.subtitles.length > 0 || withOwnTracks.current.has(servingKey),
+      variant: sources.streams[0]?.subtitle_variant,
+    };
+  }
+  const handleOwnSubtitles = useCallback(
+    (has: boolean) => {
+      const entry = servingKey ? seenSubtitles.current[servingKey] : undefined;
+      if (!has || !servingKey || !entry) return;
+      withOwnTracks.current.add(servingKey);
+      seenSubtitles.current[servingKey] = { ...entry, tracks: true };
+    },
+    [servingKey]
+  );
 
   const proxyQuery = useStreamProxyBase();
   // The episode drawer's watched marks and progress bars, from the watch history.
@@ -511,18 +625,25 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
       // Within the same title the server serving now is the next episode's default (a hint, not a pick).
       const sameAudio = (target.category ?? category) === category;
       const hint = target.anilistId === anilistId && !localRequested && sameAudio ? servingProvider : null;
-      navigate(watchPath(target.anilistId, target.episode, target.category ?? category, provider, hint ?? 'auto'), {
-        replace: true,
-      });
+      hostNavigate(watchPath(target.anilistId, target.episode, target.category ?? category, provider, hint ?? 'auto'));
     },
-    [anilistId, category, routeProvider, servingProvider, localRequested, navigate]
+    [anilistId, category, routeProvider, servingProvider, localRequested, hostNavigate]
   );
 
+  // In the corner the tab is another page: Back there only ends playback.
   const handleBack = useCallback(() => {
-    const historyIndex: unknown = window.history.state?.idx;
-    if (typeof historyIndex === 'number' && historyIndex > 0) navigate(-1);
+    if (corner) closeSession();
+    else if (canBack(useTabsStore.getState().state)) goBack();
     else navigate(`/detail/${anilistId}`, { replace: true });
-  }, [anilistId, navigate]);
+  }, [anilistId, navigate, corner, closeSession]);
+
+  // Esc with nothing left to close: the anime's page (the same unmount as Back, so the resume point is saved).
+  const handleLeave = useCallback(() => {
+    if (corner) closeSession();
+    // Back to the anime's page when it is the entry before, so it is not in the history twice.
+    else if (leavesByGoingBack(previousPath(), anilistId)) goBack();
+    else navigate(`/detail/${anilistId}`, { replace: true });
+  }, [anilistId, navigate, corner, closeSession]);
 
   const setRouteChoice = useCallback(
     (nextCategory: Category, provider: string) => {
@@ -532,8 +653,7 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
           params.set('cat', nextCategory);
           params.set('prov', provider);
           return params;
-        },
-        { replace: true }
+        }
       );
     },
     [setSearchParams]
@@ -610,6 +730,8 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
   // "Still watching?": episodes that went on by themselves since the last key, mouse or touch input.
   const autoAdvances = useRef(0);
   const [asking, setAsking] = useState<EpisodeTarget | null>(null);
+  // Another way to a new episode (a media key, the list) leaves no question behind.
+  useEffect(() => setAsking(null), [anilistId, episodeNumber]);
   useEffect(() => {
     const reset = () => {
       autoAdvances.current = 0;
@@ -689,9 +811,67 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
       .catch(() => lookedAhead.current.delete(marker));
   };
 
+  // "Try all servers again" in the server list: every server but the one playing, sites cooling
+  // down included, under the language preferences. A server that answers takes over through the
+  // same route change as a pick, so the player starts again at the saved place.
+  const [retryState, setRetryState] = useState<{ key: string; running: boolean; result: string | null } | null>(null);
+  const retryKey = `${anilistId}:${episodeNumber}:${category}`;
+  // Where the player is now; an answer for another place (closed, other route or server) is dropped.
+  const place = (open: boolean): RetryPlace => ({ open, route: `${pathname}?${search}#${category}`, serving: servingProvider });
+  const placeNow = useRef(place(true));
+  placeNow.current = place(placeNow.current.open);
+  useEffect(() => {
+    placeNow.current = { ...placeNow.current, open: true };
+    return () => {
+      placeNow.current = { ...placeNow.current, open: false };
+    };
+  }, []);
+  const retry = retryState?.key === retryKey ? retryState : null;
+  const retryBusy = !!retry?.running || sourcesQuery.isFetching;
+  const retryAll = () => {
+    if (retryBusy) return;
+    const key = retryKey;
+    const started = placeNow.current;
+    setRetryState({ key, running: true, result: null });
+    setLookup([]);
+    invoke<SourcesResult>('get_episode_sources', {
+      anilistId,
+      malId,
+      episodeNumber,
+      category,
+      titleRomaji,
+      provider: null,
+      retryAll: true,
+      exclude: servingProvider && !localRequested ? [servingProvider] : [],
+    })
+      .then((found) => {
+        const provider = found.provider;
+        if (!placeNow.current.open) return;
+        if (!retryStillWanted(started, placeNow.current)) {
+          setRetryState(null);
+          return;
+        }
+        if (!provider || found.streams.length === 0) {
+          setRetryState({ key, running: false, result: t('serverSelectDialog.retryNone') });
+          return;
+        }
+        // The answer is the entry the new route reads, so the server is not asked twice.
+        const request = { anilistId, malId, episodeNumber, category, titleRomaji, provider, fallbackToAny: false };
+        queryClient.setQueryData(episodeSourcesQuery(request).queryKey, found);
+        pickedProviders.current.add(provider);
+        setRouteChoice(category, provider);
+        setRetryState({ key, running: false, result: t('serverSelectDialog.retryNew', { name: providerLabel(provider) }) });
+      })
+      .catch(() => {
+        if (!placeNow.current.open) return;
+        setRetryState(retryStillWanted(started, placeNow.current) ? { key, running: false, result: t('serverSelectDialog.retryNone') } : null);
+      });
+  };
+  const retryStatus = retry?.running ? [t('serverSelectDialog.askingEveryProvider'), ...lookupLines].join(' ') : retry?.result ?? null;
+
   // What the end card offers: the next episode, or at a finale (not an airing show) the sequel's first.
   const [sequel, setSequel] = useState<Sequel | null>(null);
-  const finale = !nextTarget && !!details && details.status !== 'RELEASING' && !details.nextAiringEpisode;
+  const finale = !nextTarget && !!details && details.status !== 'RELEASING' && !details.nextAiringEpisode && isFinaleEpisode(episodeNumber, details.episodes);
   const upNext = ((): UpNextInfo | null => {
     if (nextTarget) {
       const episode = nextTarget.anilistId === anilistId ? episodes.find((ep) => sameEpisode(ep.number, nextTarget.episode)) : null;
@@ -714,7 +894,7 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
         auto: false,
         play: () => {
           continuingRef.current = true;
-          navigate(watchPath(sequel.id, 1, category, null, 'auto'), { replace: true });
+          hostNavigate(watchPath(sequel.id, 1, category, null, 'auto'));
         },
       };
     }
@@ -920,6 +1100,9 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
           skipModes={skipModes}
           fallbackSeconds={fallbackSecondsFor(fallbackMap, anilistId)}
           externalPlayer={settings.external_player === 'vlc' ? 'vlc' : 'mpv'}
+          corner={corner}
+          onPlayback={link.report}
+          onOwnSubtitles={handleOwnSubtitles}
           engineKind={useMpv ? 'mpv' : 'web'}
           onEngineFail={handleMpvFail}
           // Waits for the desktop status, so the Flatpak never tries to start mpv or VLC.
@@ -931,6 +1114,7 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
           upNext={upNext}
           onLookAhead={lookAhead}
           onBack={handleBack}
+          onLeave={handleLeave}
           onOpenEpisodes={openEpisodes}
           onOpenServers={openServers}
           onReload={handleReload}
@@ -945,11 +1129,13 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
         />
       ) : (
         <>
-          <PlayerTopBar
-            title={animeTitle || (detailsQuery.isError ? t('watch.anime') : t('common.loading'))}
-            meta={metaLine}
-            onBack={handleBack}
-          />
+          {!corner && (
+            <PlayerTopBar
+              title={animeTitle || (detailsQuery.isError ? t('watch.anime') : t('common.loading'))}
+              meta={metaLine}
+              onBack={handleBack}
+            />
+          )}
           {status}
         </>
       )}
@@ -961,7 +1147,9 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
       )}
 
       <StillWatchingDialog
-        isOpen={asking !== null}
+        // In the corner the episode stops at its end and the question waits for Expand: a dialog
+        // inside the inert corner could be neither seen nor answered, and would hold the app's keys.
+        isOpen={asking !== null && !corner}
         label={asking?.label ?? ''}
         onContinue={() => {
           const target = asking;
@@ -974,7 +1162,7 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
       />
 
       <PlayerPlaylistDrawer
-        isOpen={episodesOpen}
+        isOpen={episodesOpen && !corner}
         onClose={() => setEpisodesOpen(false)}
         episodes={episodes}
         watchedEpisodes={watchedEpisodes}
@@ -1011,7 +1199,7 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
       />
 
       <ServerSelectDialog
-        isOpen={serversOpen}
+        isOpen={serversOpen && !corner}
         onClose={() => setServersOpen(false)}
         anilistId={anilistId}
         animeTitle={animeTitle}
@@ -1030,9 +1218,11 @@ const WatchSession: React.FC<WatchSessionProps> = ({ anilistId, episodeNumber })
         initialCategory={category}
         activeProvider={servingProvider}
         streamFacts={seenStreams.current}
+        seenSubtitles={seenSubtitles.current}
+        retry={noPlugins ? undefined : { onRetry: retryAll, busy: retryBusy, status: retryStatus }}
         onSelectServer={handleSelectServer}
         container={container}
       />
     </div>
   );
-};
+});

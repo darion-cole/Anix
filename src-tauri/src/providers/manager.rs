@@ -1,7 +1,7 @@
 use crate::cache::L1Cache;
 use crate::clients::anilist::MediaHint;
 use crate::clients::http::{http_client, no_redirect_client};
-use crate::clients::net_guard::{check_public_url, public_http_client, public_no_redirect_client};
+use crate::clients::net_guard::{check_proxied_target, check_public_url, public_http_client, public_no_redirect_client};
 use crate::error::AppError;
 use crate::providers::resolution::{order_streams, prefer_variant, variant_of, wanted_height, VariantPref, HOLD_UNTIL, VARIANT, WANTED};
 use crate::models::{AnimeQuery, Category, EpisodeItem, ProviderData, SourcesResult, StreamItem};
@@ -187,22 +187,25 @@ async fn media_refusal(response: &mut reqwest::Response) -> Option<String> {
 }
 
 /// Refuses a URL with a private host unless the provider was given the test allowance. A
-/// literal IP never reaches the resolver filter, so every URL is checked before it is sent.
-fn guard(url: &Url, allow_private: bool) -> Result<(), String> {
+/// literal IP never reaches the resolver filter, so every URL is checked before it is sent; under
+/// a user proxy, which resolves names itself, the name is resolved here first.
+async fn guard(url: &Url, allow_private: bool) -> Result<(), String> {
     if allow_private {
-        Ok(())
-    } else {
-        check_public_url(url)
+        return Ok(());
     }
+    check_public_url(url)?;
+    check_proxied_target(url).await
 }
 
-async fn fetch_playlist(client: &Client, url: &Url, stream: &StreamItem, allow_private: bool) -> Result<String, String> {
-    guard(url, allow_private)?;
+async fn fetch_playlist(client: &Client, url: &Url, stream: &StreamItem, allow_private: bool) -> Result<(String, Url), String> {
+    guard(url, allow_private).await?;
     let request = apply_stream_headers(client.get(url.clone()), stream).timeout(VERIFY_REQUEST_TIMEOUT);
     let mut response = request.send().await.map_err(transport_reason)?;
     let host = host_of(&response);
     let headers = lowered_headers(&response);
     let status = response.status();
+    // Relative entries are resolved against where the playlist was served, after redirects.
+    let final_url = response.url().clone();
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_reason)? {
         if bytes.len() + chunk.len() > MAX_PLAYLIST_BYTES {
@@ -225,7 +228,7 @@ async fn fetch_playlist(client: &Client, url: &Url, stream: &StreamItem, allow_p
             "not an HLS playlist".to_string()
         });
     }
-    Ok(text)
+    Ok((text, final_url))
 }
 
 fn head_of_text(text: &str) -> &str {
@@ -239,18 +242,18 @@ fn head_of_text(text: &str) -> &str {
 async fn check_hls(stream: &StreamItem, url: Url, allow_private: bool) -> Result<(), String> {
     let client = if allow_private { http_client() } else { public_http_client() }.map_err(|e| e.reason())?;
 
-    let playlist = fetch_playlist(&client, &url, stream, allow_private).await?;
+    let (playlist, url) = fetch_playlist(&client, &url, stream, allow_private).await?;
     let first = first_playlist_uri(&playlist).ok_or("empty playlist")?;
     let mut target = url.join(first).map_err(|_| "playlist entry is not a URL")?;
 
     let is_master = playlist.contains("#EXT-X-STREAM-INF") || target.path().ends_with(".m3u8");
     if is_master {
-        let media_playlist = fetch_playlist(&client, &target, stream, allow_private).await?;
+        let (media_playlist, media_url) = fetch_playlist(&client, &target, stream, allow_private).await?;
         let segment = first_playlist_uri(&media_playlist).ok_or("empty media playlist")?;
-        target = target.join(segment).map_err(|_| "segment entry is not a URL")?;
+        target = media_url.join(segment).map_err(|_| "segment entry is not a URL")?;
     }
 
-    guard(&target, allow_private)?;
+    guard(&target, allow_private).await?;
     let request = apply_stream_headers(client.get(target).header(RANGE, "bytes=0-2047"), stream)
         .timeout(VERIFY_REQUEST_TIMEOUT);
     let mut response = request.send().await.map_err(transport_reason)?;
@@ -266,7 +269,7 @@ async fn check_file(stream: &StreamItem, url: Url, allow_private: bool) -> Resul
         .map_err(|e| e.reason())?;
     let mut current = url;
     for _ in 0..6 {
-        guard(&current, allow_private)?;
+        guard(&current, allow_private).await?;
         let request = apply_stream_headers(client.get(current.clone()).header(RANGE, "bytes=0-2047"), stream)
             .timeout(VERIFY_REQUEST_TIMEOUT);
         let mut response = request.send().await.map_err(transport_reason)?;
@@ -448,7 +451,7 @@ fn report(query: &AnimeQuery, episode: f64, category: &Category, provider: &str,
 }
 
 /// Joins per-provider failure reasons into one line, listing providers that failed for the same
-/// reason together: `"Miruro, AniZone: timed out; AniBD: HTTP 403 from example.org"`.
+/// reason together: `"SiteA, SiteB: timed out; SiteK: HTTP 403 from example.org"`.
 pub fn summarize_failures(failures: &[(String, String)]) -> String {
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
     for (name, reason) in failures {
@@ -1337,6 +1340,38 @@ impl ProviderManager {
         preferred_provider: Option<&str>,
         excluded: &[String],
     ) -> Result<SourcesResult, AppError> {
+        self.lookup_sources(anilist_id, mal_id, episode_number, category_str, title_romaji, preferred_provider, excluded, false)
+            .await
+    }
+
+    /// "Try all servers again" in the player: every provider but those in `excluded` (the one
+    /// playing), under the same language tiers, with sites that are cooling down after a failed
+    /// connection asked in the same race as the rest instead of after it.
+    pub async fn retry_sources_for_episode(
+        &self,
+        anilist_id: i64,
+        mal_id: Option<i64>,
+        episode_number: f64,
+        category_str: &str,
+        title_romaji: Option<String>,
+        excluded: &[String],
+    ) -> Result<SourcesResult, AppError> {
+        self.lookup_sources(anilist_id, mal_id, episode_number, category_str, title_romaji, None, excluded, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // the lookup's own arguments plus the exclusions and the cooldown switch
+    async fn lookup_sources(
+        &self,
+        anilist_id: i64,
+        mal_id: Option<i64>,
+        episode_number: f64,
+        category_str: &str,
+        title_romaji: Option<String>,
+        preferred_provider: Option<&str>,
+        excluded: &[String],
+        ignore_cooldowns: bool,
+    ) -> Result<SourcesResult, AppError> {
         note_lookup();
         let inner = &self.inner;
         let lineup = inner.lineup();
@@ -1423,6 +1458,7 @@ impl ProviderManager {
             // tried when nothing else in it delivers, so a retry never runs out of providers.
             let (first_wave, second_wave): (Vec<usize>, Vec<usize>) = match preferred {
                 Some(_) => (tier.members.clone(), Vec::new()),
+                None if ignore_cooldowns => (tier.members.clone(), Vec::new()),
                 None => tier
                     .members
                     .iter()

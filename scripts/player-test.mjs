@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Tests for the embedded mpv stand-in (MpvMedia) and the subtitle choice at load.
 //   node --experimental-strip-types scripts/player-test.mjs
+import { isSoundOutputFailure } from '../src/lib/mediaError.ts';
 import assert from 'node:assert/strict';
 import { backgroundCss, cueRule, fontFamilyCss, isHexColor, migrateLegacyBackground, rgbaCss } from '../src/lib/subtitleStyle.ts';
 import { MpvMedia } from '../src/components/player/mpvMedia.ts';
@@ -449,6 +450,19 @@ console.log('stall watchdog: ok');
   assert.equal(digitFraction('9'), 0.9);
   assert.equal(digitFraction('a'), null);
   assert.equal(digitFraction('10'), null);
+  const { sanitizeSearchHistory, SEARCH_HISTORY_LIMIT } = await import('../src/hooks/useSearchHistory.ts');
+  assert.deepEqual(sanitizeSearchHistory(['a', 3, ' ', 'b']), ['a', 'b']);
+  assert.deepEqual(sanitizeSearchHistory('x'), []);
+  assert.equal(sanitizeSearchHistory(Array.from({ length: 30 }, (_, i) => `q${i}`)).length, SEARCH_HISTORY_LIMIT);
+  const { keyJumpFraction } = await import('../src/lib/playerKeys.ts');
+  assert.equal(keyJumpFraction({ key: '1', repeat: false }), 0.1, 'AZERTY Shift+& gives key 1');
+  assert.equal(keyJumpFraction({ key: '!', repeat: false }), null);
+  assert.equal(keyJumpFraction({ key: '1', repeat: true }), null, 'no repeat');
+  const { isFinaleEpisode } = await import('../src/lib/finale.ts');
+  assert.equal(isFinaleEpisode(8, 12), false, 'a short provider list is not the end of the show');
+  assert.equal(isFinaleEpisode(12, 12), true);
+  assert.equal(isFinaleEpisode(3, null), true, 'total unknown: trust the missing next episode');
+  assert.equal(isFinaleEpisode(3, 0), true);
   assert.equal(signedSeconds(300), '+0.3');
   assert.equal(signedSeconds(-100), '-0.1');
   assert.equal(signedSeconds(0), '0');
@@ -549,7 +563,12 @@ console.log('stall watchdog: ok');
   let big = {};
   for (let i = 1; i <= 205; i++) big = sm.withFallbackSeconds(big, i, 90);
   assert.equal(Object.keys(big).length, 200, 'the map stays bounded');
-  assert.ok(!(1 in big) && 205 in big, 'the oldest entries make room');
+  assert.ok(205 in big, 'the show just set is kept');
+  let full = {};
+  for (let i = 1; i <= 200; i++) full = sm.withFallbackSeconds(full, 1000 + i, 90);
+  full = sm.withFallbackSeconds(full, 5, 95);
+  assert.equal(full[5], 95, 'a low id set on a full map is not the one dropped');
+  assert.equal(Object.keys(full).length, 200);
 
   const ep = await import('../src/lib/episodeProgress.ts');
   const rows = [[1, 720_000, 1_440_000], [2.5, 1_440_000, 1_440_000]];
@@ -778,6 +797,15 @@ console.log('stall watchdog: ok');
   assert.equal(sc.choicesFor(sc.withChoice({}, 5, { subtitle: 'x'.repeat(500) }), 5).subtitle.length, sc.MAX_CHOICE_LABEL, 'long names are cut');
   assert.deepEqual(sc.choicesFor(sc.withChoice({}, 5, { delayMs: 99999 }), 5), { delayMs: 5000 }, 'the delay stays inside its limit');
   assert.deepEqual(sc.withChoice({}, Number.NaN, { audio: 'x' }), {}, 'no id, no entry');
+
+  // The speed is kept per show too, inside the player's range.
+  assert.deepEqual(sc.choicesFor(sc.withChoice({}, 5, { speed: 1.25 }), 5), { speed: 1.25 });
+  assert.equal(sc.choicesFor(sc.withChoice({}, 5, { speed: 9 }), 5).speed, 4, 'capped at 4x');
+  assert.equal(sc.choicesFor(sc.withChoice({}, 5, { speed: 0.01 }), 5).speed, 0.25, 'raised to 0.25x');
+  assert.deepEqual(sc.withChoice({}, 5, { speed: Number.NaN }), {}, 'a bad speed is not stored');
+  assert.equal(sc.choicesFor(sc.withChoice({ 'show-5-sub': { speed: 2 } }, 5, { audio: 'x' }), 5).speed, 2, 'other choices keep the speed');
+  assert.equal(sc.startSpeed({ speed: 1.5 }), 1.5);
+  assert.equal(sc.startSpeed({}), null, 'nothing saved: the default speed stays');
 }
 {
   const rw = await import('../src/lib/rewindSubs.ts');
@@ -860,3 +888,131 @@ console.log('stall watchdog: ok');
   assert.equal(sc.startDelayMs({}), 0);
   console.log('fix-d tracks: ok');
 }
+
+// Seek-bar thumbnails: tile math and placement.
+{
+  const { thumbFrame, thumbTile, tileCss, isLocalStream, localSource } = await import('../src/lib/seekThumbs.ts');
+  const thumbs = { interval_s: 5, tile_width: 160, tile_height: 90, columns: 10, rows: 10, count: 230, sheets: ['a', 'b', 'c'] };
+  assert.equal(thumbFrame(thumbs, 0), 0);
+  assert.equal(thumbFrame(thumbs, 12), 2, 'rounds down to the frame');
+  assert.equal(thumbFrame(thumbs, -4), 0, 'clamped at the start');
+  assert.equal(thumbFrame(thumbs, 99999), 229, 'clamped at the last frame');
+  assert.equal(thumbFrame(thumbs, Number.NaN), 0);
+  assert.deepEqual(thumbTile(thumbs, 0), { sheet: 'a', column: 0, row: 0 });
+  assert.deepEqual(thumbTile(thumbs, 5 * 37), { sheet: 'a', column: 7, row: 3 });
+  assert.deepEqual(thumbTile(thumbs, 5 * 100), { sheet: 'b', column: 0, row: 0 });
+  assert.deepEqual(thumbTile(thumbs, 5 * 229), { sheet: 'c', column: 9, row: 2 });
+  assert.equal(thumbTile({ ...thumbs, sheets: ['a'] }, 5 * 150), null, 'sheet missing');
+  assert.deepEqual(tileCss(thumbs, { sheet: 'a', column: 7, row: 3 }), {
+    backgroundImage: 'url("a")', backgroundSize: '1600px 900px', backgroundPosition: '-1120px -270px',
+  });
+  assert.equal(isLocalStream('http://127.0.0.1:1234/tok/local/abc'), true);
+  assert.equal(isLocalStream('http://127.0.0.1:1234/tok/stream/abc'), false);
+  assert.equal(isLocalStream(''), false);
+  const { buildProxyUrl } = await import('../src/lib/streamProxy.ts');
+  const bare = 'http://127.0.0.1:4321/tok/local/abc123';
+  assert.equal(localSource(bare), bare, 'bare form');
+  assert.equal(localSource(buildProxyUrl('http://127.0.0.1:4321/tok', { url: bare })), bare, 'wrapped like the players do');
+  assert.equal(localSource(buildProxyUrl('http://127.0.0.1:4321/tok', { url: 'https://cdn.example/v.m3u8', referer: 'https://x' })), null, 'wrapped stream');
+  assert.equal(localSource('http://127.0.0.1:4321/tok/proxy'), null, 'no url param');
+  assert.equal(localSource('http://127.0.0.1:4321/tok/proxy?url=' + encodeURIComponent('not a url')), null);
+  assert.equal(localSource('not a url'), null);
+  assert.equal(localSource(''), null);
+  assert.equal(localSource('https://cdn.example/v.mp4'), null);
+}
+
+// Corner player (#12): where the playback session goes when the router moves.
+{
+  const { movedTo, nextDock, watchPathOf } = await import('../src/lib/playerDock.ts');
+  assert.equal(watchPathOf('/watch/21/3', '?cat=dub'), '/watch/21/3?cat=dub');
+  assert.equal(watchPathOf('/watch/-100000021/12.5', ''), '/watch/-100000021/12.5', 'stand-in ids and half episodes');
+  assert.equal(watchPathOf('/watch/abc/3', ''), null, 'not an anime id');
+  assert.equal(watchPathOf('/watch/21/x', ''), null, 'not an episode');
+  assert.equal(watchPathOf('/detail/21', ''), null);
+  assert.equal(watchPathOf('/watch/21/3/', '?cat=sub'), '/watch/21/3?cat=sub', 'one trailing slash, as the router allows');
+  assert.equal(watchPathOf('/watch/21/3//', ''), null, 'not two');
+
+  const at = (watchPath, playing = true, cornerAllowed = true, pushed = true) => ({ watchPath, playing, cornerAllowed, pushed });
+  const back = (path, playing = false) => at(path, playing, true, false); // Back, Forward, a hash set by hand (POP), a tab switch
+  const docked = nextDock(null, at('/watch/21/3?cat=sub'));
+  assert.deepEqual(docked, { path: '/watch/21/3?cat=sub', corner: false, generation: 1 }, 'opening Watch docks a new session');
+  assert.equal(nextDock(null, at(null)), null, 'nothing plays on other pages');
+
+  // Moving inside the player (next episode, other server): the session takes the path, then the router follows.
+  const moved = movedTo(docked, '/watch/21/4?cat=sub');
+  assert.deepEqual(moved, { path: '/watch/21/4?cat=sub', corner: false, generation: 1, own: ['/watch/21/3?cat=sub'] }, 'its old path stays its own');
+  assert.equal(nextDock(moved, at('/watch/21/4?cat=sub')), moved, 'its own replace keeps the same session');
+  assert.equal(movedTo(docked, docked.path), docked, 'no move');
+  const many = Array.from({ length: 30 }, (_, i) => `/watch/21/${i + 2}`).reduce(movedTo, docked);
+  assert.equal(many.own.length, 20, 'only the last 20 paths are kept');
+  assert.equal(many.own.at(-1), '/watch/21/30');
+
+  // Leaving Watch: the corner only while playing and allowed; otherwise playback stops as before.
+  const corner = nextDock(docked, at(null));
+  assert.deepEqual(corner, { ...docked, corner: true }, 'leaving while playing goes to the corner');
+  assert.equal(nextDock(docked, at(null, false)), null, 'leaving while paused or loading stops');
+  assert.equal(nextDock(docked, at(null, true, false)), null, 'the setting is off: leaving stops');
+
+  // In the corner: browsing keeps it, paused or not.
+  assert.equal(nextDock(corner, at(null, false)), corner, 'browsing keeps the corner');
+  // Expand, or a URL without audio or extension, docks the same player with its own choices.
+  assert.deepEqual(nextDock(corner, at('/watch/21/3?cat=sub')), docked, 'Expand: same player');
+  assert.deepEqual(nextDock(corner, at('/watch/21/3')), docked, 'no cat or prov in the URL: no preference');
+  assert.deepEqual(nextDock(corner, back('/watch/21/3?hint=x')), docked, 'other parameters do not count');
+  assert.deepEqual(nextDock(movedTo(corner, '/watch/21/3?cat=sub&prov=x'), at('/watch/21/3?cat=sub&prov=auto')).generation, 1, 'prov=auto (a Detail link): no preference');
+  // Another anime, episode, audio or extension starts a new player.
+  assert.deepEqual(nextDock(corner, at('/watch/21/3?cat=dub&prov=x')), { path: '/watch/21/3?cat=dub&prov=x', corner: false, generation: 2 }, 'other audio: new player');
+  assert.deepEqual(nextDock(corner, at('/watch/99/1')), { path: '/watch/99/1', corner: false, generation: 2 });
+  assert.deepEqual(nextDock(corner, at('/watch/21/4?cat=sub')), { path: '/watch/21/4?cat=sub', corner: false, generation: 2 }, 'another episode of the same title');
+
+  // The corner moved on (auto-advance, party follow, server) while the tab still names the page it left.
+  const advanced = movedTo(corner, '/watch/21/4?cat=sub');
+  assert.equal(advanced.corner, true, 'an auto-advance in the corner keeps it there');
+  assert.equal(nextDock(advanced, at(null, false)), advanced, 'and keeps it while browsing');
+  const advancedDocked = { ...advanced, corner: false };
+  assert.deepEqual(nextDock(advanced, back('/watch/21/3?cat=sub')), advancedDocked, 'Back to the page it left: same player, its episode');
+  assert.deepEqual(nextDock(advanced, at('/watch/21/3?cat=sub')), { path: '/watch/21/3?cat=sub', corner: false, generation: 2 }, 'that episode opened anew from a link: a new player');
+  assert.deepEqual(nextDock(advanced, at('/watch/21/4?cat=sub')), advancedDocked, 'Expand: its own episode');
+  assert.deepEqual(nextDock(advanced, back('/watch/21/5')), { path: '/watch/21/5', corner: false, generation: 2 }, 'Back to another Watch page: a new player');
+  assert.equal(nextDock(advancedDocked, back('/watch/21/3?cat=sub')), advancedDocked, 'Forward/Back to its own stale entry while docked: same player');
+
+  // Hash moves (POP) to another anime, audio or extension (the ext-lab repros): a new player.
+  const extA = nextDock(null, at('/watch/113415/1?cat=sub&prov=ext-a'));
+  const left = nextDock(extA, at(null));
+  assert.deepEqual(nextDock(left, back('/watch/113415/1?cat=dub&prov=ext-b')), { path: '/watch/113415/1?cat=dub&prov=ext-b', corner: false, generation: 2 }, 'from the corner: dub + ext-b plays');
+  assert.deepEqual(nextDock(extA, back('/watch/113415/1?cat=sub&prov=ext-b')), { path: '/watch/113415/1?cat=sub&prov=ext-b', corner: false, generation: 2 }, 'docked: another extension');
+  assert.equal(nextDock(nextDock(extA, at(null, false)), back('/watch/113415/1?cat=dub&prov=ext-b')).path, '/watch/113415/1?cat=dub&prov=ext-b', 'left paused (or corner off): a fresh player');
+  const frieren = nextDock(null, at('/watch/154587/1?cat=sub'));
+  assert.deepEqual(nextDock(frieren, back('/watch/182255/1?cat=sub', true)), { path: '/watch/182255/1?cat=sub', corner: false, generation: 2 }, 'docked: another anime');
+  assert.deepEqual(nextDock(frieren, back('/watch/154587/2?cat=dub', true)), { path: '/watch/154587/2?cat=dub', corner: false, generation: 2 }, 'docked: another episode');
+}
+
+// Corner player (#12): a watch party guest follows the host into the corner, not back to Watch.
+{
+  const { partyFollow } = await import('../src/lib/playerDock.ts');
+  const target = '/watch/21/4?cat=sub&prov=auto';
+  assert.deepEqual(partyFollow('/detail/9', '/watch/21/3?cat=sub&prov=x', target), { kind: 'corner' }, 'corner: its episode changes, the tab stays');
+  assert.deepEqual(partyFollow('/detail/9', '/watch/21/4?cat=sub&prov=x', target), { kind: 'stay' }, 'corner already on it');
+  assert.deepEqual(partyFollow('/detail/9', '/watch/21/4?cat=dub', target), { kind: 'corner' }, 'other audio');
+  assert.deepEqual(partyFollow('/watch/21/3?cat=sub', null, target), { kind: 'route', replace: true }, 'from Watch: replaced');
+  assert.deepEqual(partyFollow('/detail/9', null, target), { kind: 'route', replace: false }, 'from another page: a new entry');
+  assert.deepEqual(partyFollow('/watch/21/4?cat=sub&hint=x', null, target), { kind: 'stay' }, 'already there');
+}
+
+// Corner player (#12): every router move is seen, also between entries hash history keys "default".
+{
+  const { routeMark } = await import('../src/lib/playerDock.ts');
+  assert.notEqual(routeMark('default', '/watch/1/1', '?prov=local'), routeMark('default', '/library', ''), 'reload, then a hash set by hand');
+  assert.notEqual(routeMark('a1', '/library', ''), routeMark('b2', '/library', ''), 'a push to the same page is still a move');
+  assert.equal(routeMark('a1', '/library', ''), routeMark('a1', '/library', ''), 'a re-render is not');
+}
+
+// A lost sound server is not a network error (WebKit reports it as MEDIA_ERR_NETWORK).
+assert.equal(isSoundOutputFailure('Media failed to load: pa_stream_writable_size() failed: Connection terminated'), true);
+assert.equal(isSoundOutputFailure('PipeWire stream error'), true);
+assert.equal(isSoundOutputFailure('ALSA: underrun'), true);
+assert.equal(isSoundOutputFailure('Media failed to load: HTTP 403'), false);
+assert.equal(isSoundOutputFailure('papa_bear(1)'), false);
+assert.equal(isSoundOutputFailure(''), false);
+assert.equal(isSoundOutputFailure(undefined), false);
+console.log('sound output errors: ok');

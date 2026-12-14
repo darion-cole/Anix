@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { ArrowRight, Search, Home, Compass, Bookmark, Calendar, Settings as SettingsIcon, X, Palette, Puzzle, UserRound, Globe, History } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import clsx from 'clsx';
@@ -106,6 +106,8 @@ const PaletteBody: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
   const handleSelect = (idx: number) => {
     if (idx < 0) return;
+    // Results of an older query are still on screen while the new one is typed; wait for them.
+    if (idx >= animeOffset && idx < navOffset && trimmed !== debouncedQuery) return;
     if (idx < animeOffset) {
       const recent = recents[idx];
       searchHistory.record(recent);

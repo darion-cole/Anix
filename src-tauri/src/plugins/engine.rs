@@ -500,6 +500,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, state: Rc<HostState>) -> rquickjs::Result<O
             ctx.clone(),
             move |ctx: Ctx<'js>, id: u32, request: String, body: TypedArray<'js, u8>| -> rquickjs::Result<()> {
                 let fail = |reason: String| {
+                    // The answer is counted off when it arrives, so it is counted on here.
+                    st.requests_in_flight.set(st.requests_in_flight.get() + 1);
                     let _ = st.tx.send(Message::FetchDone {
                         generation: st.generation,
                         id,
@@ -695,7 +697,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, state: Rc<HostState>) -> rquickjs::Result<O
     let st = state.clone();
     host.set(
         "docLoad",
-        Function::new(ctx.clone(), move |html: String| st.dom.borrow_mut().load(&html))?,
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, html: String| {
+            st.dom.borrow_mut().load(&html).map_err(|e| js_error(&ctx, e))
+        })?,
     )?;
     let st = state.clone();
     host.set(

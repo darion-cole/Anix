@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { isAppRoute, routeHandledBySession, takeStartRoute } from '../../lib/startRoute';
+import { useLocation, useNavigate } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '../ui/Button';
 import { Modal } from '../ui/Modal';
-import { MPV_STATUS_KEY, useEmbeddedMpvStatus } from '../../hooks/useEmbeddedMpv';
+import { MPV_STATUS_KEY, useEmbeddedMpvStatus } from '../../hooks/useEmbeddedMpvStatus';
 import { t } from '../../i18n';
 import { useHighModule } from '../meme/Meme';
 
@@ -50,11 +51,10 @@ export const EngineConfirmDialog: React.FC = () => {
   const open = status?.ask_confirm === true && !answered;
 
   useEffect(() => {
-    invoke<string | null>('embedded_mpv_take_route')
-      .then((route) => {
-        if (route && route.startsWith('/') && !route.startsWith('//')) navigate(route, { replace: true });
-      })
-      .catch(() => {});
+    void takeStartRoute().then(async (route) => {
+      // With "Last session" the restore opens it in a tab of its own, after the saved tabs are back.
+      if (isAppRoute(route) && !(await routeHandledBySession())) navigate(route, { replace: true });
+    });
   }, [navigate]);
 
   const answer = useCallback(

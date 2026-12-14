@@ -188,7 +188,7 @@ pub fn upcoming_label(item: &Upcoming, now: i64) -> String {
 }
 
 /// "today 18:30", "tomorrow 09:00" or "Tue 18:30", in local time.
-fn when_label(at: i64, now: i64) -> String {
+pub fn when_label(at: i64, now: i64) -> String {
     let (Some(at_tm), Some(now_tm)) = (local_tm(at), local_tm(now)) else {
         return String::new();
     };
@@ -197,14 +197,26 @@ fn when_label(at: i64, now: i64) -> String {
     let lang = crate::i18n::current();
     if same_year && at_tm.tm_yday == now_tm.tm_yday {
         crate::i18n::fill(lang, "today", &[("time", &time)])
-    } else if same_year && at_tm.tm_yday == now_tm.tm_yday + 1 {
+    } else if is_next_day((now_tm.tm_year, now_tm.tm_yday), (at_tm.tm_year, at_tm.tm_yday)) {
         crate::i18n::fill(lang, "tomorrow", &[("time", &time)])
     } else {
         format!("{} {}", crate::i18n::weekday(lang, at_tm.tm_wday.rem_euclid(7) as usize), time)
     }
 }
 
-fn local_tm(at: i64) -> Option<libc::tm> {
+/// Whether `at` is the calendar day after `now`; both as (years since 1900, day of the year from 0),
+/// so the last day of a year is followed by day 0 of the next.
+pub fn is_next_day(now: (i32, i32), at: (i32, i32)) -> bool {
+    let (year, yday) = now;
+    let days_in_year = if (year + 1900) % 4 == 0 && ((year + 1900) % 100 != 0 || (year + 1900) % 400 == 0) { 366 } else { 365 };
+    if yday + 1 < days_in_year {
+        at == (year, yday + 1)
+    } else {
+        at == (year + 1, 0)
+    }
+}
+
+pub fn local_tm(at: i64) -> Option<libc::tm> {
     let t: libc::time_t = at as libc::time_t;
     // SAFETY: localtime_r writes into the zeroed struct it is given.
     unsafe {

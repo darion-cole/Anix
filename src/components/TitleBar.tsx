@@ -1,13 +1,16 @@
 import React from 'react';
-import { Minus, Square, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Minus, Square, X } from 'lucide-react';
 import clsx from 'clsx';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { Window as TauriWindow } from '@tauri-apps/api/window';
 import { useSettings } from '../hooks/useSettings';
 import { DEFAULT_DESKTOP_APPEARANCE, useDesktopAppearance } from '../hooks/useDesktopAppearance';
 import type { WindowButtonKind, WindowButtonsSetting } from '../types';
-import { t, type TKey } from '../i18n';
+import { t, useLocale, type TKey } from '../i18n';
 import { useFullscreenElement } from '../hooks/useFullscreen';
+import { useNavState } from '../hooks/useNavHistory';
+import { goBack, goForward } from '../stores/tabsStore';
+import { TabStrip } from './TabStrip';
 import { useHighModule, type MemeSpot } from './meme/Meme';
 
 type WindowAction = 'minimize' | 'toggleMaximize' | 'close';
@@ -94,8 +97,28 @@ const ButtonGroup: React.FC<{ buttons: WindowButtonKind[] }> = ({ buttons }) => 
   );
 };
 
+const NAV_CLASS =
+  'flex h-8 w-8 items-center justify-center text-text-muted cursor-pointer transition-colors hover:bg-ink/10 hover:text-text-primary disabled:cursor-default disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-text-muted';
+
+/** Back and forward through the pages visited; each is off at the end of the history. */
+const NavButtons: React.FC = () => {
+  const { back, forward } = useNavState();
+  const button = (label: string, enabled: boolean, go: () => void, icon: React.ReactNode) => (
+    <button type="button" disabled={!enabled} onClick={go} aria-label={label} title={label} className={NAV_CLASS}>
+      {icon}
+    </button>
+  );
+  return (
+    <div className="flex items-center">
+      {button(t('nav.back'), back, goBack, <ChevronLeft aria-hidden="true" className="h-4 w-4 rtl:-scale-x-100" />)}
+      {button(t('nav.forward'), forward, goForward, <ChevronRight aria-hidden="true" className="h-4 w-4 rtl:-scale-x-100" />)}
+    </div>
+  );
+};
+
 /** Custom title bar; the window is created without native decorations. */
 export const TitleBar: React.FC = () => {
+  useLocale(); // re-read the page's direction when the language changes
   const isFullscreen = useFullscreenElement() !== null;
   const { data: settings } = useSettings();
   const { data: desktop = DEFAULT_DESKTOP_APPEARANCE } = useDesktopAppearance();
@@ -120,6 +143,11 @@ export const TitleBar: React.FC = () => {
       )}
     >
       <ButtonGroup buttons={left} />
+      {/* The page's direction: in right to left, back points right and the tabs flow from the right. */}
+      <div data-tauri-drag-region dir={document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr'} className="flex min-w-0 flex-1 items-center">
+        <NavButtons />
+        <TabStrip />
+      </div>
       <span
         className={clsx(
           'ui-titlebar-name pointer-events-none text-xs font-medium text-text-muted',
